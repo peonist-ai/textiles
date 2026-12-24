@@ -1,0 +1,20 @@
+{
+  "eos_id": 120025,
+  "extra_eos_ids": [],
+  "vocab": 120832,
+  "chat": {
+    "call_format": "hy4_xml",
+    "terminal": "<\uff5chy_end:opensource\uff5c>",
+    "bos": "<\uff5chy_start:opensource\uff5c>",
+    "thinking": "toggle",
+    "think_open": "<think:opensource>",
+    "think_close": "</think:opensource>",
+    "think_end": "</think:opensource>",
+    "call_marker": "<tool_calls:opensource>",
+    "reasoning_efforts": [
+      "none",
+      "high"
+    ],
+    "reasoning_default": "high"
+  }
+}

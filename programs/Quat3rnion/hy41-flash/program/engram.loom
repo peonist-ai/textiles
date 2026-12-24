@@ -1,0 +1,280 @@
+// Hy4.1-Flash Engram request generator:
+// Matches halo-infer/rocm/hy4/engram.inc (FlashNgramHashState):
+// - 4 Engram layers (0-indexed: 1, 11, 21, 31)
+// - Order 3 (bigrams + trigrams), 8 heads/order = 16 heads/layer
+// - Row width: 96 BF16 = 192 bytes/row
+// - Signed 64-bit modulo corrected to [0, prime) matching Triton int64 semantics.
+// - Each span owns [3 prior mapped IDs, mapped tokens] at 4 * packed_start in scratch.
+// - Recurrent Engram history sits at byte offset 17,694,720 inside each slot's recurrent region.
+
+kernel.def export("hy41_engram_map") @hy41_engram_map(%spans: index) {
+  %c1 = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%wave, %c1, %c1) : index
+} launch(%t_arg: index, %s_arg: index, %meta: buffer, %tokens: buffer, %origins: buffer, %arena: buffer, %map: buffer, %scratch: buffer) {
+  %T = index.assume %t_arg [range(%t_arg, 1, 2048)] : index
+  %S = index.assume %s_arg [range(%s_arg, 1, 2048)] : index
+  %o0 = index.constant 0 : offset
+  %header = index.constant 16 : offset
+  %history = index.constant 17694720 : offset
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %wave = index.constant 32 : index
+  %size = index.mul %T, %c4 : index
+  %hdr = buffer.view %meta[%o0] : buffer -> view<4xi32>
+  %plan = buffer.view %meta[%header] : buffer -> view<[%S]x9xi32>
+  %table = buffer.view %origins[%o0] : buffer -> view<4x5xi64>
+  %ids = buffer.view %tokens[%o0] : buffer -> view<[%T]xi32>
+  %vocab = buffer.view %map[%o0] : buffer -> view<120832xi32>
+  %seq = buffer.view %scratch[%o0] : buffer -> view<[%size]xi32>
+  %wg = kernel.workgroup.id<x> : index
+  %s = index.assume %wg [lt(%wg, %S)] : index
+  %si = index.cast %s : index to i32
+  %lane = kernel.workitem.id<x> : index
+  %count = view.load %hdr[0] : view<4xi32> -> i32
+  %live = scalar.cmpi ult, %si, %count : i32
+  scf.if %live {
+    %len32 = view.load %plan[%s, 0] : view<[%S]x9xi32> -> i32
+    %pos32 = view.load %plan[%s, 1] : view<[%S]x9xi32> -> i32
+    %row32 = view.load %plan[%s, 3] : view<[%S]x9xi32> -> i32
+    %start32 = view.load %plan[%s, 4] : view<[%S]x9xi32> -> i32
+    %length = scalar.assume %len32 [range(%len32, 1, 2048)] : i32
+    %begin32 = scalar.assume %start32 [range(%start32, 0, 2047)] : i32
+    %len = index.cast %length : i32 to index
+    %start = index.cast %begin32 : i32 to index
+    %base = index.mul %start, %c4 : index
+    %prefix = index.cmp ult, %lane, %c3 : index
+    scf.if %prefix {
+      %j = index.sub %c2, %lane : index
+      %j32 = index.cast %j : index to i32
+      %exists = scalar.cmpi ult, %j32, %pos32 : i32
+      %prior = scf.if %exists -> (i32) {
+        %row = scalar.assume %row32 [range(%row32, 0, 3)] : i32
+        %r = index.cast %row : i32 to index
+        %reader = view.load %table[%r, 0] : view<4x5xi64> -> i64
+        %writer = view.load %table[%r, 1] : view<4x5xi64> -> i64
+        %frontier = view.load %table[%r, 3] : view<4x5xi64> -> i64
+        %pos = scalar.extui %pos32 : i32 to i64
+        %first = scalar.cmpi eq, %pos, %frontier : i64
+        %chosen = scf.select %first, %reader, %writer : i64
+        %src = scalar.assume %chosen [range(%chosen, 0, 9223372036854775807)] : i64
+        %off = index.cast %src : i64 to offset
+        %at = index.add %off, %history : offset
+        %tail = buffer.view %arena[%at] : buffer -> view<3xi32>
+        %k = index.assume %j [range(%j, 0, 2)] : index
+        %old = view.load %tail[%k] : view<3xi32> -> i32
+        scf.yield %old : i32
+      } else {
+        %dead = scalar.constant -1 : i32
+        scf.yield %dead : i32
+      }
+      %p = index.add %base, %lane : index
+      %pb = index.assume %p [lt(%p, %size)] : index
+      view.store %prior, %seq[%pb] : i32, view<[%size]xi32>
+    }
+    scf.for %i = [%lane to %len step %wave] {
+      %slot = index.add %start, %i : index
+      %t = index.assume %slot [lt(%slot, %T)] : index
+      %raw = view.load %ids[%t] : view<[%T]xi32> -> i32
+      %z32 = scalar.constant 0 : i32
+      %vlim = scalar.constant 120832 : i32
+      %in_lo = scalar.cmpi sge, %raw, %z32 : i32
+      %in_hi = scalar.cmpi slt, %raw, %vlim : i32
+      %in_v = scalar.andi %in_lo, %in_hi : i1
+      %mapped = scf.if %in_v -> (i32) {
+        %id = scalar.assume %raw [range(%raw, 0, 120831)] : i32
+        %key = index.cast %id : i32 to index
+        %m = view.load %vocab[%key] : view<120832xi32> -> i32
+        scf.yield %m : i32
+      } else {
+        %dead = scalar.constant -1 : i32
+        scf.yield %dead : i32
+      }
+      %begin = index.add %base, %c3 : index
+      %p = index.add %begin, %i : index
+      %pb = index.assume %p [lt(%p, %size)] : index
+      view.store %mapped, %seq[%pb] : i32, view<[%size]xi32>
+    }
+  }
+  kernel.return
+}
+
+// One wave per (packed token, Engram layer 0..3). Lanes 0..15 emit one 64-byte HAL record each.
+kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%tokens, %c4, %c1) workgroup_size(%wave, %c1, %c1) : index
+} launch(%t_arg: index, %s_arg: index, %meta: buffer, %origins: buffer, %arena: buffer, %map: buffer, %scratch: buffer, %multipliers: buffer, %primes: buffer, %offsets: buffer, %requests: buffer) {
+  %T = index.assume %t_arg [range(%t_arg, 1, 2048)] : index
+  %S = index.assume %s_arg [range(%s_arg, 1, 2048)] : index
+  %o0 = index.constant 0 : offset
+  %header = index.constant 16 : offset
+  %history = index.constant 17694720 : offset
+  %record = index.constant 64 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %z32 = scalar.constant 0 : i32
+  %z64 = scalar.constant 0 : i64
+  %pad_idx = index.constant 120002 : index
+  %bytes = scalar.constant 192 : i64
+  %size = index.mul %T, %c4 : index
+  %hdr = buffer.view %meta[%o0] : buffer -> view<4xi32>
+  %plan = buffer.view %meta[%header] : buffer -> view<[%S]x9xi32>
+  %table = buffer.view %origins[%o0] : buffer -> view<4x5xi64>
+  %vocab = buffer.view %map[%o0] : buffer -> view<120832xi32>
+  %pad = view.load %vocab[%pad_idx] : view<120832xi32> -> i32
+  %seq = buffer.view %scratch[%o0] : buffer -> view<[%size]xi32>
+  %mul = buffer.view %multipliers[%o0] : buffer -> view<4x3xi64>
+  %prime = buffer.view %primes[%o0] : buffer -> view<4x16xi64>
+  %offset = buffer.view %offsets[%o0] : buffer -> view<4x16xi64>
+  %wg = kernel.workgroup.id<x> : index
+  %t = index.assume %wg [lt(%wg, %T)] : index
+  %y = kernel.workgroup.id<y> : index
+  %layer = index.assume %y [range(%y, 0, 3)] : index
+  %lane = kernel.workitem.id<x> : index
+  %t32 = index.cast %t : index to i32
+  %count = view.load %hdr[0] : view<4xi32> -> i32
+  %bounded = scalar.assume %count [range(%count, 0, 2048)] : i32
+  %live = index.cast %bounded : i32 to index
+  %capacity = index.mul %T, %c16 : index
+  %stride = index.add %capacity, %c1 : index
+  %list = index.mul %layer, %stride : index
+  %at = index.scale %list, %record : index, offset -> offset
+  %start = index.add %at, %record : offset
+  %records = buffer.view %requests[%start] : buffer -> view<[%capacity]x8xi64>
+  // Pre-fill padded slots with valid row-0 reads so read_indirect executes a full batch cleanly.
+  %init_active = index.cmp ult, %lane, %c16 : index
+  scf.if %init_active {
+    %icol = index.assume %lane [range(%lane, 0, 15)] : index
+    %islot = index.madd %t, %c16, %icol : index
+    %in_n = index.assume %islot [lt(%islot, %capacity)] : index
+    %idst_row = index.madd %layer, %capacity, %in_n : index
+    %idst64 = index.cast %idst_row : index to i64
+    %idst = scalar.muli %idst64, %bytes : i64
+    view.store %z64, %records[%in_n, 0] : i64, view<[%capacity]x8xi64>
+    view.store %idst, %records[%in_n, 1] : i64, view<[%capacity]x8xi64>
+    view.store %bytes, %records[%in_n, 2] : i64, view<[%capacity]x8xi64>
+    view.store %z64, %records[%in_n, 3] : i64, view<[%capacity]x8xi64>
+    view.store %z64, %records[%in_n, 4] : i64, view<[%capacity]x8xi64>
+    view.store %z64, %records[%in_n, 5] : i64, view<[%capacity]x8xi64>
+    view.store %z64, %records[%in_n, 6] : i64, view<[%capacity]x8xi64>
+    view.store %z64, %records[%in_n, 7] : i64, view<[%capacity]x8xi64>
+  }
+  scf.for %i = [%c0 to %live step %c1] {
+    %s = index.assume %i [lt(%i, %S)] : index
+    %len = view.load %plan[%s, 0] : view<[%S]x9xi32> -> i32
+    %begin = view.load %plan[%s, 4] : view<[%S]x9xi32> -> i32
+    %local = scalar.subi %t32, %begin : i32
+    %inside = scalar.cmpi ult, %local, %len : i32
+    scf.if %inside {
+      %start32 = scalar.assume %begin [range(%begin, 0, 2047)] : i32
+      %packed = index.cast %start32 : i32 to index
+      %base = index.madd %packed, %c3, %t : index
+      %current = index.add %base, %c3 : index
+      %active = index.cmp ult, %lane, %c16 : index
+      scf.if %active {
+        %col = index.assume %lane [range(%lane, 0, 15)] : index
+        %group = index.div %col, %c8 : index
+        %last = index.add %group, %c1 : index
+        %valid = scalar.constant true : i1
+        %hash, %_valid = scf.for %j = [%c0 to %c3 step %c1](%h = %z64 : i64, %ok = %valid : i1) -> (i64, i1) unroll {
+          %k = index.assume %j [range(%j, 0, 2)] : index
+          %p = index.sub %current, %k : index
+          %pb = index.assume %p [range(%p, 0, 8191), lt(%p, %size)] : index
+          %id = view.load %seq[%pb] : view<[%size]xi32> -> i32
+          %mapped = scalar.cmpi sge, %id, %z32 : i32
+          %keep = scalar.andi %ok, %mapped : i1
+          %value = scf.select %keep, %id, %pad : i32
+          %wide = scalar.extui %value : i32 to i64
+          %factor = view.load %mul[%layer, %k] : view<4x3xi64> -> i64
+          %term = scalar.muli %wide, %factor : i64
+          %next = scalar.xori %h, %term : i64
+          %use = index.cmp ule, %k, %last : index
+          %partial = scf.select %use, %next, %h : i64
+          scf.yield %partial, %keep : i64, i1
+        }
+        // Signed 64-bit remainder corrected to [0, modulus) matching engram.inc
+        %modulus = view.load %prime[%layer, %col] : view<4x16xi64> -> i64
+        %first = view.load %offset[%layer, %col] : view<4x16xi64> -> i64
+        %srem = scalar.remsi %hash, %modulus : i64
+        %is_neg = scalar.cmpi slt, %srem, %z64 : i64
+        %srem_pos = scalar.addi %srem, %modulus : i64
+        %rem = scf.select %is_neg, %srem_pos, %srem : i64
+        %row = scalar.addi %first, %rem : i64
+        %src = scalar.muli %row, %bytes : i64
+        %slot = index.madd %t, %c16, %col : index
+        %n = index.assume %slot [lt(%slot, %capacity)] : index
+        %dst_row = index.madd %layer, %capacity, %n : index
+        %dst64 = index.cast %dst_row : index to i64
+        %dst = scalar.muli %dst64, %bytes : i64
+        view.store %src, %records[%n, 0] : i64, view<[%capacity]x8xi64>
+        view.store %dst, %records[%n, 1] : i64, view<[%capacity]x8xi64>
+        view.store %bytes, %records[%n, 2] : i64, view<[%capacity]x8xi64>
+        view.store %z64, %records[%n, 3] : i64, view<[%capacity]x8xi64>
+        view.store %z64, %records[%n, 4] : i64, view<[%capacity]x8xi64>
+        view.store %z64, %records[%n, 5] : i64, view<[%capacity]x8xi64>
+        view.store %z64, %records[%n, 6] : i64, view<[%capacity]x8xi64>
+        view.store %z64, %records[%n, 7] : i64, view<[%capacity]x8xi64>
+      }
+      // Commit last 3 mapped IDs once (layer==0, last token of span), newest first.
+      %c1_i32 = scalar.constant 1 : i32
+      %end = scalar.addi %local, %c1_i32 : i32
+      %final = scalar.cmpi eq, %end, %len : i32
+      %l0 = index.cmp eq, %layer, %c0 : index
+      %low = index.cmp ult, %lane, %c3 : index
+      %owner = scalar.andi %l0, %low : i1
+      %commit = scalar.andi %owner, %final : i1
+      scf.if %commit {
+        %row32 = view.load %plan[%s, 3] : view<[%S]x9xi32> -> i32
+        %row = scalar.assume %row32 [range(%row32, 0, 3)] : i32
+        %r = index.cast %row : i32 to index
+        %dst_base = view.load %table[%r, 1] : view<4x5xi64> -> i64
+        %writer = scalar.assume %dst_base [range(%dst_base, 0, 9223372036854775807)] : i64
+        %off = index.cast %writer : i64 to offset
+        %dest = index.add %off, %history : offset
+        %tail = buffer.view %arena[%dest] : buffer -> view<3xi32>
+        %j = index.assume %lane [range(%lane, 0, 2)] : index
+        %p = index.sub %current, %j : index
+        %pb = index.assume %p [range(%p, 0, 8191), lt(%p, %size)] : index
+        %id = view.load %seq[%pb] : view<[%size]xi32> -> i32
+        view.store %id, %tail[%j] : i32, view<3xi32>
+      }
+    }
+  }
+  %lead = index.cmp eq, %t, %c0 : index
+  %low = index.cmp ult, %lane, %c8 : index
+  %write = scalar.andi %lead, %low : i1
+  scf.if %write {
+    %head = buffer.view %requests[%at] : buffer -> view<8xi64>
+    %j = index.assume %lane [range(%lane, 0, 7)] : index
+    %first = index.cmp eq, %j, %c0 : index
+    %entries = index.cast %capacity : index to i64
+    %word = scf.select %first, %entries, %z64 : i64
+    view.store %word, %head[%j] : i64, view<8xi64>
+  }
+  kernel.return
+}
+
+config.decl @llm.tokens : %value: index where [range(%value, 1, 2048)]
+config.decl @llm.spans : %value: index where [range(%value, 1, 2048)]
+
+command.def public @llm_engram_requests() launch(%weights: buffer, %metadata: buffer, %tokens: buffer, %origins: buffer, %arena: buffer, %requests: buffer) {
+  %T = config.get @llm.tokens : index
+  %S = config.get @llm.spans : index
+  %slot = index.constant 16 : offset
+  %bytes = index.scale %T, %slot : index, offset -> offset
+  %seq = buffer.alloca<global> align(256) %bytes : buffer
+  %map = command.parameter %weights, "engram.token_map" : view<483328xi8>
+  %mul = command.parameter %weights, "engram.multipliers" : view<96xi8>
+  %primes = command.parameter %weights, "engram.primes" : view<512xi8>
+  %offsets = command.parameter %weights, "engram.offsets" : view<512xi8>
+  kernel.launch @hy41_engram_map[%S](%T, %S, %metadata, %tokens, %origins, %arena, %map, %seq) : [index](index, index, buffer, buffer, buffer, buffer, view<483328xi8>, buffer)
+  kernel.launch @hy41_engram_records[%T](%T, %S, %metadata, %origins, %arena, %map, %seq, %mul, %primes, %offsets, %requests) : [index](index, index, buffer, buffer, buffer, view<483328xi8>, buffer, view<96xi8>, view<512xi8>, view<512xi8>, buffer)
+  command.return
+}

@@ -1,0 +1,8 @@
+// Zero-staging pass-through weight policy for repacked Hy4.1-Flash safetensors.
+// All INT4-g128 routed experts, FP8-128x128 attention weights, BF16/F32 dense weights,
+// and file-backed BF16 Engram tables are stored directly in GPU-ready layout by packing/pack_hy41.py.
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %zero = scalar.constant 0 : i64
+  func.return %zero : i64
+}

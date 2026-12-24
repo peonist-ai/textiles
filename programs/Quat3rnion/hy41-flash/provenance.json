@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "program": "Quat3rnion/hy41-flash",
+  "authors": [
+    {
+      "github": "Quat3rnion"
+    }
+  ],
+  "license": "Apache-2.0",
+  "derived_from": [
+    {
+      "source": "https://github.com/Quat3rnion/halo-infer",
+      "revision": "5654e606",
+      "license": "MIT",
+      "changes": "Ported Hy4/Hy4.1-Flash math (iHC 4-stream residual, MLA + SWA + DSA compressed IndexPool, LatentMoE top-16/512, file-backed Engram n-gram hashing and gating) to Loom 0.3.0 IR with INT4-g128 and FP8-128x128 kernels."
+    },
+    {
+      "source": "https://github.com/loom-fun/loom-skills",
+      "revision": "7742274043128fb58b4665585c9c1892905193a4",
+      "license": "MIT",
+      "changes": "Text service v1 package structure (prepare, storage, control, service, weights, Gumbel-max sampling)."
+    },
+    {
+      "source": "https://github.com/peonist-ai/textiles",
+      "revision": "ca9fc72b37834f589f7807bd3ac9e46923cb557c",
+      "license": "Apache-2.0",
+      "changes": "Control IR JSON/string/marker helpers and Gumbel-max token selection pattern adapted from programs/Quat3rnion/nemochonk."
+    }
+  ],
+  "weights": [
+    {
+      "repository": "tencent/Hy4.1-flash",
+      "revision": "0db369642c550cab91645d0c4a6bc1739da2ac0c",
+      "license": "Tencent-Hy-License-1.0"
+    },
+    {
+      "repository": "tencent/Hy4.1-flash-INT4",
+      "revision": "2e1120e7a523a05f1092f066e565e0b55c6e887b",
+      "license": "Tencent-Hy-License-1.0"
+    }
+  ],
+  "third_party_files": [
+    {
+      "path": "tokenizer.json",
+      "source": "https://huggingface.co/tencent/Hy4.1-flash/blob/0db369642c550cab91645d0c4a6bc1739da2ac0c/tokenizer.json",
+      "license": "Tencent-Hy-License-1.0"
+    },
+    {
+      "path": "TENCENT-HY-LICENSE.txt",
+      "source": "https://huggingface.co/tencent/Hy4.1-flash/blob/0db369642c550cab91645d0c4a6bc1739da2ac0c/LICENSE",
+      "license": "Tencent-Hy-License-1.0"
+    }
+  ],
+  "loom_version": "0.3.0",
+  "tested_with": "halogen-flash-server 0.24.1 on AMD Strix Halo (gfx1151, 128 GiB): package-native startup (default rows=4 and HALOGEN_KV_SLOTS=2), reasoning_effort none/high split, OpenAI sampling (greedy/seeds/top_k/top_p), Hy4 XML tool calls + multi-turn tool response, 8-client concurrency, stream cancellation recovery, prefix-cached >prefill_capacity (1449 tok) passkey retrieval, and GPU kernel unit tests via loom-test --device=amdgpu."
+}

@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Pack tencent/Hy4.1-flash (BF16) or tencent/Hy4.1-flash-INT4 into Loom 0.3.0 safetensors shards
+for programs/Quat3rnion/hy41-flash.
+
+Supports:
+  1. Direct lossless repack of tencent/Hy4.1-flash-INT4 (INT4-g128 routed experts,
+     FP8-128x128 attention q_b/gate/o_proj on layers 1..41, BF16 dense/norms/embed/lm_head).
+  2. Quantization from BF16 tencent/Hy4.1-flash into the exact same INT4-g128 + FP8-128x128 schema.
+  3. Zero-copy hardlinking (or copying with --copy-engram) of the 4 single-tensor file-backed
+     Engram BF16 tables (layers 1, 11, 21, 31).
+
+Also exposes pure-NumPy reference implementations used by GPU kernel verification tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import struct
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+# ---- Hy4.1-Flash architectural constants ----
+VOCAB_SIZE = 120832
+HIDDEN = 3072
+HC_MULT = 4
+N_LAYERS = 42
+DENSE_INTER = 13824
+MOE_INTER = 1536
+ROUTED_DIM = 1536
+N_EXPERTS = 512
+TOPK = 16
+Q_LORA_RANK = 1024
+KV_LORA_RANK = 512
+QK_NOPE = 192
+QK_ROPE = 64
+V_HEAD_DIM = 256
+DSA_HEADS = 32
+SWA_HEADS = 64
+SWA_WINDOW = 512
+INDEX_HEADS = 16
+INDEX_DIM = 128
+INDEX_RATIO = 4
+INDEX_GROUPS = 512
+ENGRAM_LAYERS = (1, 11, 21, 31)
+ENGRAM_HEADS_TOTAL = 16  # 2 n-gram orders (2, 3) x 8 heads
+ENGRAM_HEAD_DIM = 96
+ENGRAM_PAD_ID = 120002
+RMS_EPS = 1e-5
+HC_EPS = 1e-6
+HC_MAG = 2.0
+ROUTED_SCALE = 3.998
+SWIGLU_LIMIT = 10.0
+
+DSA_LAYERS = frozenset({0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41})
+
+EXPERT_SHARD_RANGES = (
+    ("experts_01_10.safetensors", range(1, 11)),
+    ("experts_11_20.safetensors", range(11, 21)),
+    ("experts_21_30.safetensors", range(21, 31)),
+    ("experts_31_41.safetensors", range(31, 42)),
+)
+
+
+# ---- Exact BF16 / FP8 / INT4 codecs & NumPy reference math ----
+
+def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    u = arr.view(np.uint32).copy()
+    finite = (u & np.uint32(0x7F800000)) != np.uint32(0x7F800000)
+    u[finite] += np.uint32(0x7FFF) + ((u[finite] >> np.uint32(16)) & np.uint32(1))
+    return (u >> np.uint32(16)).astype(np.uint16)
+
+
+def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (np.asarray(u16, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def round_bf16(x: np.ndarray) -> np.ndarray:
+    return bf16_u16_to_f32(f32_to_bf16_u16(x))
+
+
+def e4m3fn_to_f32(codes: np.ndarray) -> np.ndarray:
+    u = np.asarray(codes, dtype=np.uint32)
+    sign = np.where((u & 128) != 0, -1.0, 1.0).astype(np.float32)
+    e = (u >> 3) & 15
+    m = u & 7
+    val = np.where(
+        e == 0,
+        m.astype(np.float32) * np.float32(2.0 ** -9),
+        (8.0 + m.astype(np.float32)) * np.ldexp(np.ones_like(e, dtype=np.float32), e.astype(np.int32) - 10),
+    )
+    val = np.where((e == 15) & (m == 7), np.float32(np.nan), val)
+    return sign * val
+
+
+def f32_to_e4m3fn(x: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even float32 -> E4M3FN uint8 (saturating at +-448)."""
+    arr = np.asarray(x, dtype=np.float32)
+    sign = (arr.view(np.uint32) >> np.uint32(31)).astype(np.uint8) << np.uint8(7)
+    mag = np.minimum(np.abs(arr), np.float32(448.0))
+    # Build LUT-free exact RN-even encoding:
+    out = np.zeros(arr.shape, dtype=np.uint8)
+    sub = mag < np.float32(2.0 ** -6)
+    if np.any(sub):
+        q = np.rint(mag[sub] * np.float32(2.0 ** 9)).astype(np.int32)
+        q = np.clip(q, 0, 8)
+        out[sub] = q.astype(np.uint8)  # q==8 cleanly becomes e=1, m=0 -> 0x08!
+    norm = ~sub
+    if np.any(norm):
+        v = mag[norm]
+        mant, exp = np.frexp(v)  # v = mant * 2^exp, mant in [0.5, 1.0)
+        # mant * 16 in [8, 16), round to integer in [8, 16]
+        q = np.rint(mant * np.float32(16.0)).astype(np.int32)
+        carry = q == 16
+        q = np.where(carry, 8, q)
+        exp = np.where(carry, exp + 1, exp)
+        e_field = np.clip(exp + 6, 1, 15)
+        m_field = np.where((e_field == 15) & (q - 8 == 7), 6, q - 8)
+        out[norm] = ((e_field << 3) | m_field).astype(np.uint8)
+    return (sign | out).astype(np.uint8)
+
+
+def quantize_int4_g128(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Symmetric group-128 INT4 quantization matching compressed-tensors pack-quantized format.
+
+    Input shape: [..., K] with K % 128 == 0.
+    Returns:
+      packed: int32 [..., K // 8] (8 unsigned 4-bit nibbles (q + 8) per int32, little-endian)
+      scales: uint16 (BF16) [..., K // 128]
+    """
+    orig = w_f32.shape
+    assert orig[-1] % 128 == 0
+    k = orig[-1]
+    g = w_f32.reshape(*orig[:-1], k // 128, 128)
+    amax = np.max(np.abs(g), axis=-1)
+    scale_f32 = np.where(amax > 0.0, amax / np.float32(7.0), np.float32(1.0)).astype(np.float32)
+    scale_bf16 = f32_to_bf16_u16(scale_f32)
+    scale_q = bf16_u16_to_f32(scale_bf16)
+    inv = np.where(scale_q > 0.0, np.float32(1.0) / scale_q, np.float32(0.0))
+    q = np.clip(np.rint(g * inv[..., None]).astype(np.int32), -8, 7)
+    u4 = (q + 8).astype(np.uint32).reshape(*orig[:-1], k // 8, 8)
+    packed = np.zeros(orig[:-1] + (k // 8,), dtype=np.uint32)
+    for b in range(8):
+        packed |= u4[..., b] << np.uint32(4 * b)
+    return packed.view(np.int32), scale_bf16
+
+
+def dequantize_int4_g128(packed_i32: np.ndarray, scales_bf16: np.ndarray) -> np.ndarray:
+    u = packed_i32.view(np.uint32)
+    orig = u.shape[:-1]
+    k8 = u.shape[-1]
+    nib = np.empty(orig + (k8, 8), dtype=np.float32)
+    for b in range(8):
+        nib[..., b] = (((u >> np.uint32(4 * b)) & np.uint32(0xF)).astype(np.int32) - 8).astype(np.float32)
+    w = nib.reshape(*orig, k8 // 16, 128)
+    sc = bf16_u16_to_f32(scales_bf16)
+    return (w * sc[..., None]).reshape(*orig, k8 * 8)
+
+
+def quantize_fp8_128x128(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Symmetric block-128x128 FP8_E4M3 quantization matching compressed-tensors float-quantized."""
+    m, k = w_f32.shape
+    assert m % 128 == 0 and k % 128 == 0
+    blk = w_f32.reshape(m // 128, 128, k // 128, 128)
+    amax = np.max(np.abs(blk), axis=(1, 3))
+    scale_f32 = np.where(amax > 0.0, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
+    scale_bf16 = f32_to_bf16_u16(scale_f32)
+    scale_q = bf16_u16_to_f32(scale_bf16)
+    inv = np.where(scale_q > 0.0, np.float32(1.0) / scale_q, np.float32(0.0))
+    codes = f32_to_e4m3fn(blk * inv[:, None, :, None]).reshape(m, k)
+    return codes, scale_bf16
+
+
+def dequantize_fp8_128x128(codes_u8: np.ndarray, scales_bf16: np.ndarray) -> np.ndarray:
+    m, k = codes_u8.shape
+    w = e4m3fn_to_f32(codes_u8).reshape(m // 128, 128, k // 128, 128)
+    sc = bf16_u16_to_f32(scales_bf16)
+    return (w * sc[:, None, :, None]).reshape(m, k)
+
+
+def engram_multipliers(seed: int, layer_1based: int, max_id: int, order: int = 3) -> np.ndarray:
+    """Exact NumPy PCG64 multipliers matching halo-infer/rocm/hy4/engram.inc."""
+    rng = np.random.default_rng(seed + 10007 * layer_1based)
+    bound = ((1 << 63) - 1) // (max_id + 1) // 2
+    vals = rng.integers(0, bound, size=order, dtype=np.int64)
+    return (vals * np.int64(2) + np.int64(1)).astype(np.int64)
+
+
+# ---- Safetensors reader / streaming writer ----
+
+DTYPE_NP = {
+    "F32": np.float32,
+    "F16": np.float16,
+    "BF16": np.uint16,
+    "I32": np.int32,
+    "I64": np.int64,
+    "U8": np.uint8,
+    "F8_E4M3": np.uint8,
+}
+
+
+class HFSourceDB:
+    """Memory-lean random-access reader for multi-shard HF safetensors checkpoints."""
+
+    def __init__(self, src_dir: Path):
+        self.src_dir = src_dir
+        self.config = json.loads((src_dir / "config.json").read_text())
+        self.index = json.loads((src_dir / "model.safetensors.index.json").read_text())
+        self.weight_map: Dict[str, str] = self.index["weight_map"]
+        self._headers: Dict[str, Tuple[int, Dict[str, dict]]] = {}
+
+    def _shard_header(self, shard: str) -> Tuple[int, Dict[str, dict]]:
+        if shard not in self._headers:
+            with open(self.src_dir / shard, "rb") as f:
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen).decode("utf-8"))
+            self._headers[shard] = (8 + hlen, hdr)
+        return self._headers[shard]
+
+    def has(self, name: str) -> bool:
+        return name in self.weight_map
+
+    def meta(self, name: str) -> Tuple[str, List[int]]:
+        shard = self.weight_map[name]
+        _, hdr = self._shard_header(shard)
+        m = hdr[name]
+        return m["dtype"], list(m["shape"])
+
+    def read_raw(self, name: str) -> Tuple[np.ndarray, str]:
+        shard = self.weight_map[name]
+        base, hdr = self._shard_header(shard)
+        m = hdr[name]
+        dtype_s = m["dtype"]
+        shape = m["shape"]
+        s, e = m["data_offsets"]
+        with open(self.src_dir / shard, "rb") as f:
+            f.seek(base + s)
+            buf = f.read(e - s)
+        arr = np.frombuffer(buf, dtype=DTYPE_NP[dtype_s]).reshape(shape).copy()
+        return arr, dtype_s
+
+    def read_bf16_u16(self, name: str) -> np.ndarray:
+        arr, dt = self.read_raw(name)
+        if dt == "BF16":
+            return arr
+        if dt == "F32":
+            return f32_to_bf16_u16(arr)
+        raise ValueError(f"{name}: unexpected dtype {dt} for BF16")
+
+    def read_f32(self, name: str) -> np.ndarray:
+        arr, dt = self.read_raw(name)
+        if dt == "F32":
+            return arr
+        if dt == "BF16":
+            return bf16_u16_to_f32(arr)
+        raise ValueError(f"{name}: unexpected dtype {dt} for F32")
+
+
+class SafetensorsWriter:
+    """Stream tensors directly to disk with a 1 MiB reserved JSON header."""
+
+    RESERVED_HEADER = 1 << 20
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.partial = path.with_name(path.name + ".partial")
+        self.fp = open(self.partial, "wb")
+        self.fp.seek(8 + self.RESERVED_HEADER)
+        self.header: Dict[str, dict] = {}
+        self.offset = 0
+
+    def add(self, name: str, arr: np.ndarray, dtype: str) -> None:
+        arr = np.ascontiguousarray(arr)
+        raw = arr.tobytes()
+        end = self.offset + len(raw)
+        self.header[name] = {
+            "dtype": dtype,
+            "shape": list(arr.shape),
+            "data_offsets": [self.offset, end],
+        }
+        self.fp.write(raw)
+        self.offset = end
+
+    def close(self) -> None:
+        hdr_bytes = json.dumps(self.header, separators=(",", ":")).encode("utf-8")
+        if len(hdr_bytes) > self.RESERVED_HEADER:
+            raise RuntimeError(f"{self.path}: header {len(hdr_bytes)} > {self.RESERVED_HEADER}")
+        padded = hdr_bytes.ljust(self.RESERVED_HEADER, b" ")
+        self.fp.seek(0)
+        self.fp.write(struct.pack("<Q", len(padded)))
+        self.fp.write(padded)
+        self.fp.flush()
+        os.fsync(self.fp.fileno())
+        self.fp.close()
+        os.replace(self.partial, self.path)
+
+
+def pack_fp8_or_quant(db: HFSourceDB, writer: SafetensorsWriter, src_key: str, dst_stem: str) -> None:
+    scale_key = src_key + "_scale"
+    if db.has(scale_key):
+        codes, dt = db.read_raw(src_key)
+        assert dt == "F8_E4M3", f"{src_key}: expected F8_E4M3, got {dt}"
+        scales = db.read_bf16_u16(scale_key)
+    else:
+        w = db.read_f32(src_key)
+        codes, scales = quantize_fp8_128x128(w)
+    writer.add(f"{dst_stem}.codes", codes, "U8")
+    writer.add(f"{dst_stem}.scales", scales, "BF16")
+
+
+def pack_experts_layer(db: HFSourceDB, writer: SafetensorsWriter, layer: int) -> None:
+    for src_base, dst_stem in (
+        (f"model.layers.{layer}.mlp.experts.gate_up_proj", f"blk.{layer}.exp_gu"),
+        (f"model.layers.{layer}.mlp.experts.down_proj", f"blk.{layer}.exp_down"),
+    ):
+        if db.has(src_base + "_packed"):
+            packed, dt_p = db.read_raw(src_base + "_packed")
+            scales, dt_s = db.read_raw(src_base + "_scale")
+            assert dt_p == "I32" and dt_s == "BF16", f"{src_base}: {dt_p}/{dt_s}"
+        else:
+            # Quantize BF16 experts per expert slice to keep RAM bounded
+            arr, dt = db.read_raw(src_base)
+            assert dt == "BF16"
+            n_exp, rows, cols = arr.shape
+            packed = np.empty((n_exp, rows, cols // 8), dtype=np.int32)
+            scales = np.empty((n_exp, rows, cols // 128), dtype=np.uint16)
+            for e in range(n_exp):
+                p, s = quantize_int4_g128(bf16_u16_to_f32(arr[e]))
+                packed[e] = p
+                scales[e] = s
+        writer.add(f"{dst_stem}.packed", packed, "I32")
+        writer.add(f"{dst_stem}.scales", scales, "BF16")
+
+
+def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
+    db = HFSourceDB(src_dir)
+    tc = db.config["text_config"]
+    param_dir = dst_dir / "parameter"
+    param_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. io.safetensors
+    io_path = param_dir / "io.safetensors"
+    print(f"[1/4] Writing {io_path} ...")
+    w_io = SafetensorsWriter(io_path)
+    w_io.add("token_embd.weight", db.read_bf16_u16("model.embed_tokens.weight"), "BF16")
+    w_io.add("lm_head.weight", db.read_bf16_u16("lm_head.weight"), "BF16")
+    w_io.add("output_norm.weight", db.read_bf16_u16("model.norm.weight"), "BF16")
+    w_io.add("output_hc_fn.weight", db.read_f32("model.hc_head.hc_head_fn"), "F32")
+    w_io.add("output_hc_base.weight", db.read_f32("model.hc_head.hc_head_base"), "F32")
+    w_io.add("output_hc_scale.weight", db.read_f32("model.hc_head.hc_head_scale"), "F32")
+
+    # Engram metadata tables (token_map padded to VOCAB_SIZE with identity suffix)
+    raw_map, dt = db.read_raw("model.layers.1.engram_layer.lookup_table")
+    assert dt == "I32"
+    token_map = np.arange(VOCAB_SIZE, dtype=np.int32)
+    token_map[: len(raw_map)] = raw_map
+    max_id = int(np.max(raw_map))
+    seed = int(tc.get("engram_seed", 0))
+    order = int(tc.get("engram_max_ngram_size", 3))
+    muls = np.zeros((len(ENGRAM_LAYERS), order), dtype=np.int64)
+    primes = np.zeros((len(ENGRAM_LAYERS), ENGRAM_HEADS_TOTAL), dtype=np.int64)
+    offsets = np.zeros((len(ENGRAM_LAYERS), ENGRAM_HEADS_TOTAL), dtype=np.int64)
+    vocab_sizes = tc["engram_layer_head_vocab_sizes"]
+    for idx_e, layer in enumerate(ENGRAM_LAYERS):
+        muls[idx_e] = engram_multipliers(seed, layer + 1, max_id, order)
+        groups = vocab_sizes[str(layer + 1)]
+        flat_p = [int(p) for grp in groups for p in grp]
+        assert len(flat_p) == ENGRAM_HEADS_TOTAL
+        primes[idx_e] = np.array(flat_p, dtype=np.int64)
+        cur = 0
+        for h, p in enumerate(flat_p):
+            offsets[idx_e, h] = cur
+            cur += p
+    w_io.add("engram.token_map", token_map, "I32")
+    w_io.add("engram.multipliers", muls, "I64")
+    w_io.add("engram.primes", primes, "I64")
+    w_io.add("engram.offsets", offsets, "I64")
+    w_io.close()
+
+    # 2. dense.safetensors
+    dense_path = param_dir / "dense.safetensors"
+    print(f"[2/4] Writing {dense_path} ...")
+    w_dense = SafetensorsWriter(dense_path)
+    for l in range(N_LAYERS):
+        p = f"model.layers.{l}"
+        b = f"blk.{l}"
+        # iHC
+        for site, dst_site in (("attn", "attn"), ("mlp", "ffn")):
+            w_dense.add(f"{b}.hc_{dst_site}_fn.weight", db.read_f32(f"{p}.hc_{site}_layer.hc_pre.hc_fn"), "F32")
+            w_dense.add(f"{b}.hc_{dst_site}_base.weight", db.read_f32(f"{p}.hc_{site}_layer.hc_pre.hc_base"), "F32")
+            w_dense.add(f"{b}.hc_{dst_site}_scale.weight", db.read_f32(f"{p}.hc_{site}_layer.hc_pre.hc_scale"), "F32")
+        # Layer norms
+        w_dense.add(f"{b}.attn_norm.weight", db.read_bf16_u16(f"{p}.input_layernorm.weight"), "BF16")
+        w_dense.add(f"{b}.post_attn_norm.weight", db.read_bf16_u16(f"{p}.self_attn.post_proj_norm.weight"), "BF16")
+        w_dense.add(f"{b}.ffn_norm.weight", db.read_bf16_u16(f"{p}.post_attention_layernorm.weight"), "BF16")
+        post_ffn_key = f"{p}.mlp.post_fc2_norm.weight" if l == 0 else f"{p}.mlp.combine_output_norm.weight"
+        w_dense.add(f"{b}.post_ffn_norm.weight", db.read_bf16_u16(post_ffn_key), "BF16")
+        # Attention
+        w_dense.add(f"{b}.attn_q_a.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_proj.weight"), "BF16")
+        w_dense.add(f"{b}.attn_q_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_layernorm.weight"), "BF16")
+        w_dense.add(f"{b}.attn_kv_a.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_proj_with_mqa.weight"), "BF16")
+        w_dense.add(f"{b}.attn_kv_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_layernorm.weight"), "BF16")
+        w_dense.add(f"{b}.attn_kv_b.weight", db.read_bf16_u16(f"{p}.self_attn.kv_b_proj.weight"), "BF16")
+        w_dense.add(f"{b}.attn_sinks.weight", db.read_f32(f"{p}.self_attn.learnable_sink_param"), "F32")
+        if l == 0:
+            w_dense.add(f"{b}.attn_q_b.weight", db.read_bf16_u16(f"{p}.self_attn.q_b_proj.weight"), "BF16")
+            w_dense.add(f"{b}.attn_gate.weight", db.read_bf16_u16(f"{p}.self_attn.linear_gate.weight"), "BF16")
+            w_dense.add(f"{b}.attn_o.weight", db.read_bf16_u16(f"{p}.self_attn.o_proj.weight"), "BF16")
+        else:
+            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b")
+            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate")
+            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.o_proj.weight", f"{b}.attn_o")
+        # DSA compressed indexer
+        if l in DSA_LAYERS:
+            ci = f"{p}.self_attn.compressed_indexer"
+            w_dense.add(f"{b}.idx_k.weight", db.read_bf16_u16(f"{ci}.token_key_projection.weight"), "BF16")
+            w_dense.add(f"{b}.idx_k_norm.weight", db.read_bf16_u16(f"{ci}.token_key_norm.weight"), "BF16")
+            w_dense.add(f"{b}.idx_comp_v.weight", db.read_f32(f"{ci}.key_value_projection.weight"), "F32")
+            w_dense.add(f"{b}.idx_comp_g.weight", db.read_f32(f"{ci}.key_gate_projection.weight"), "F32")
+            w_dense.add(f"{b}.idx_comp_ape.weight", db.read_f32(f"{ci}.intra_group_ape"), "F32")
+            w_dense.add(f"{b}.idx_comp_norm.weight", db.read_f32(f"{ci}.key_norm.weight"), "F32")
+            w_dense.add(f"{b}.idx_q.weight", db.read_bf16_u16(f"{ci}.query_projection.weight"), "BF16")
+            w_dense.add(f"{b}.idx_head_w.weight", db.read_bf16_u16(f"{ci}.head_weight_projection.weight"), "BF16")
+        # MLP dense / shared / router / latent projections
+        if l == 0:
+            w_dense.add(f"{b}.ffn_gate.weight", db.read_bf16_u16(f"{p}.mlp.gate_proj.weight"), "BF16")
+            w_dense.add(f"{b}.ffn_up.weight", db.read_bf16_u16(f"{p}.mlp.up_proj.weight"), "BF16")
+            w_dense.add(f"{b}.ffn_down.weight", db.read_bf16_u16(f"{p}.mlp.down_proj.weight"), "BF16")
+        else:
+            w_dense.add(f"{b}.sh_gate.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.gate_proj.weight"), "BF16")
+            w_dense.add(f"{b}.sh_up.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.up_proj.weight"), "BF16")
+            w_dense.add(f"{b}.sh_down.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.down_proj.weight"), "BF16")
+            w_dense.add(f"{b}.router_w.weight", db.read_bf16_u16(f"{p}.mlp.gate.weight"), "BF16")
+            w_dense.add(f"{b}.router_bias.weight", db.read_f32(f"{p}.mlp.gate.e_score_correction_bias"), "F32")
+            w_dense.add(f"{b}.routed_down.weight", db.read_bf16_u16(f"{p}.mlp.routed_expert_down_proj.weight"), "BF16")
+            w_dense.add(f"{b}.routed_up.weight", db.read_bf16_u16(f"{p}.mlp.routed_expert_up_proj.weight"), "BF16")
+        # Engram projections / norms / scales
+        if l in ENGRAM_LAYERS:
+            eg = f"{p}.engram_layer"
+            lnorms = np.stack([db.read_bf16_u16(f"{eg}.lookup_per_head_norms.{h}.weight") for h in range(ENGRAM_HEADS_TOTAL)], axis=0)
+            w_dense.add(f"{b}.eg_lookup_norms.weight", lnorms, "BF16")
+            w_dense.add(f"{b}.eg_v_proj.weight", db.read_bf16_u16(f"{eg}.value_proj.weight"), "BF16")
+            w_dense.add(f"{b}.eg_v_proj.bias", db.read_bf16_u16(f"{eg}.value_proj.bias"), "BF16")
+            w_dense.add(f"{b}.eg_pre_gamma.weight", db.read_bf16_u16(f"{eg}.unified_pre_gamma"), "BF16")
+            k_w = np.stack([db.read_bf16_u16(f"{eg}.key_projs.{c}.weight") for c in range(HC_MULT)], axis=0)
+            k_b = np.stack([db.read_bf16_u16(f"{eg}.key_projs.{c}.bias") for c in range(HC_MULT)], axis=0)
+            n_k = np.stack([db.read_bf16_u16(f"{eg}.norm_key.{c}.weight") for c in range(HC_MULT)], axis=0)
+            n_q = np.stack([db.read_bf16_u16(f"{eg}.norm_query.{c}.weight") for c in range(HC_MULT)], axis=0)
+            sc = np.stack([db.read_bf16_u16(f"{eg}.unified_per_hc_scales.{c}") for c in range(HC_MULT)], axis=0)
+            w_dense.add(f"{b}.eg_k_projs.weight", k_w, "BF16")
+            w_dense.add(f"{b}.eg_k_projs.bias", k_b, "BF16")
+            w_dense.add(f"{b}.eg_norm_k.weight", n_k, "BF16")
+            w_dense.add(f"{b}.eg_norm_q.weight", n_q, "BF16")
+            w_dense.add(f"{b}.eg_hc_scales.weight", sc, "BF16")
+    w_dense.close()
+
+    # 3. Routed expert INT4-g128 shards
+    print("[3/4] Writing INT4-g128 routed expert shards ...")
+    for shard_name, layer_range in EXPERT_SHARD_RANGES:
+        sp = param_dir / shard_name
+        print(f"  -> {sp} (layers {layer_range.start}..{layer_range.stop - 1})")
+        w_exp = SafetensorsWriter(sp)
+        for l in layer_range:
+            pack_experts_layer(db, w_exp, l)
+        w_exp.close()
+
+    # 4. File-backed Engram BF16 tables (single-tensor source shards)
+    print("[4/4] Linking file-backed Engram shards ...")
+    for l in ENGRAM_LAYERS:
+        key = f"model.layers.{l}.engram_layer.multi_head_embedding.embedding.weight"
+        src_shard = src_dir / db.weight_map[key]
+        dst_shard = param_dir / f"engram_{l}.safetensors"
+        if dst_shard.exists() or dst_shard.is_symlink():
+            dst_shard.unlink()
+        if copy_engram:
+            shutil.copy2(src_shard, dst_shard)
+        else:
+            try:
+                os.link(src_shard, dst_shard)
+            except OSError:
+                shutil.copy2(src_shard, dst_shard)
+        print(f"  -> {dst_shard.name} ({src_shard.name})")
+
+    # Copy tokenizer if present
+    tok_src = src_dir / "tokenizer.json"
+    if tok_src.exists():
+        shutil.copy2(tok_src, dst_dir / "tokenizer.json")
+    print("Done.")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("source", type=Path, help="Path to tencent/Hy4.1-flash-INT4 or tencent/Hy4.1-flash")
+    ap.add_argument("output", type=Path, help="Destination Loom package directory")
+    ap.add_argument("--copy-engram", action="store_true", help="Copy Engram shards instead of hardlinking")
+    args = ap.parse_args()
+    pack_all(args.source, args.output, copy_engram=args.copy_engram)
+
+
+if __name__ == "__main__":
+    main()
