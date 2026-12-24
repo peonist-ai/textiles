@@ -11,8 +11,9 @@
 // - Residual staging buffer (%allocation 0): 49,152 B/token (4 x 3072 x f32);
 //     before @llm_advance/@llm_verify, holds 4 Engram layers x 16 heads x 192 B = 12,288 B/token;
 //     after @llm_advance/@llm_verify, holds post-output_norm hidden states (12,288 B/token) for DFly2 carry.
-// - DFly2 drafter carry (%allocation 6, when drafting != 0): 12,288 B per (rows + pins) owner slot
-//     (target post-output_norm hidden state at pos - 1); DFly2 reuses target paged KV directly (0 extra KV cache).
+// - DFly2 + 6-gram drafter carry (%allocation 6, when drafting != 0): 274,432 B per (rows + pins) owner slot:
+//     [0, 12,288)      target post-output_norm hidden state at pos - 1 (3072 x f32)
+//     [12,288, 274,432) 65,536-token rolling history ring buffer (65536 x i32) for 6-gram/4-gram proposal.
 
 func.def @allocation(%records: buffer, %slot: index, %bytes: i64, %clear: i64) {
   %origin = index.constant 0 : offset
@@ -123,9 +124,9 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
   func.call @allocation(%allocations, %c4, %token_bytes, %c0_i64) : (buffer, index, i64, i64)
   func.call @allocation(%allocations, %c5, %span_floor, %c0_i64) : (buffer, index, i64, i64)
 
-  // DFly2 drafter allocations: carry (12,288 B per owner slot), committed plan, verification results.
+  // DFly2 + 6-gram drafter allocations: carry (274,432 B = 12,288 B hidden + 262,144 B 65536-tok ring per owner slot).
   // DFly2 reuses the target's paged KV cache directly (allocations 9 & 10 stay 0).
-  %carry_stride = scalar.constant 12288 : i64
+  %carry_stride = scalar.constant 274432 : i64
   %owners = scalar.addi %rows, %pins : i64
   %carry_bytes = scalar.muli %owners, %carry_stride : i64
   %committed_stride = scalar.constant 40 : i64

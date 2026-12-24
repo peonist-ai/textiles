@@ -1198,7 +1198,7 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   view.store %eos, %hdr[1] : i32, view<4xi32>
   view.store %c0_i32, %hdr[2] : i32, view<4xi32>
 
-  %fc_b = scalar.assume %first_count [range(%first_count, 0, 2048)] : i32
+  %fc_b = scalar.assume %first_count [range(%first_count, 0, 4096)] : i32
   %n_sp = index.cast %fc_b : i32 to index
   %plv = buffer.view %plan[%o0] : buffer -> view<[%n_sp]x9xi32>
   %dev = buffer.view %metadata[%o16] : buffer -> view<[%n_sp]x9xi32>
@@ -1245,7 +1245,7 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   }
   view.store %total, %hdr[3] : i32, view<4xi32>
 
-  %ic_b = scalar.assume %input_count [range(%input_count, 0, 2048)] : i32
+  %ic_b = scalar.assume %input_count [range(%input_count, 0, 4096)] : i32
   %ic64 = scalar.extui %ic_b : i32 to i64
   %in_bytes = scalar.muli %ic64, %c4_i64 : i64
   %in_off = index.cast %in_bytes : i64 to offset
@@ -1264,10 +1264,10 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
     %beg32 = view.load %plv[%sb, 4] : view<[%n_sp]x9xi32> -> i32
     %knw32 = view.load %plv[%sb, 5] : view<[%n_sp]x9xi32> -> i32
     %cur32 = view.load %dev[%sb, 4] : view<[%n_sp]x9xi32> -> i32
-    %len_b = scalar.assume %len32 [range(%len32, 0, 2048)] : i32
-    %beg_b = scalar.assume %beg32 [range(%beg32, 0, 2047)] : i32
-    %knw_b = scalar.assume %knw32 [range(%knw32, 0, 2048)] : i32
-    %cur_b = scalar.assume %cur32 [range(%cur32, 0, 2047)] : i32
+    %len_b = scalar.assume %len32 [range(%len32, 0, 4096)] : i32
+    %beg_b = scalar.assume %beg32 [range(%beg32, 0, 4095)] : i32
+    %knw_b = scalar.assume %knw32 [range(%knw32, 0, 4096)] : i32
+    %cur_b = scalar.assume %cur32 [range(%cur32, 0, 4095)] : i32
     %len_i = index.cast %len_b : i32 to index
     %beg_i = index.cast %beg_b : i32 to index
     %knw_i = index.cast %knw_b : i32 to index
@@ -1291,7 +1291,7 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
       view.store %c0_i32, %flat[%di] : i32, view<[%words]xi32>
     }
   }
-  %tot_b = scalar.assume %total [range(%total, 0, 2048)] : i32
+  %tot_b = scalar.assume %total [range(%total, 0, 4096)] : i32
   %tot64 = scalar.extui %tot_b : i32 to i64
   %tok_bytes = scalar.muli %tot64, %c4_i64 : i64
 
@@ -1327,7 +1327,7 @@ func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_pla
   %c1_i32 = scalar.constant 1 : i32
   %prog_bytes = buffer.length %progress
   buffer.fill %c0_i32, %progress[%o0], %prog_bytes : i32
-  %cnt_b = scalar.assume %count [range(%count, 0, 2048)] : i32
+  %cnt_b = scalar.assume %count [range(%count, 0, 4096)] : i32
   %n = index.cast %cnt_b : i32 to index
   %plv = buffer.view %plan[%o0] : buffer -> view<[%n]x9xi32>
   %prog = buffer.view %progress[%o0] : buffer -> view<[%n]x21xi32>
@@ -1395,7 +1395,7 @@ func.def public @publish_epoch_pc(%control_state: buffer, %plan: buffer, %media_
     %c1 = index.constant 1 : index
     %c7_32 = scalar.constant 7 : i32
     %c8_32 = scalar.constant 8 : i32
-    %cnt_b = scalar.assume %count [range(%count, 1, 2048)] : i32
+    %cnt_b = scalar.assume %count [range(%count, 1, 4096)] : i32
     %len_i = index.cast %cnt_b : i32 to index
     %recs = buffer.view %first_results[%o0] : buffer -> view<[%len_i]x10xi32>
     %pout = buffer.view %proposal_counts[%o0] : buffer -> view<[%len_i]xi32>
@@ -1492,7 +1492,7 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
     scf.yield %done_a : i64
   }
 
-  // 4. DFly2 carry save (~3 us copy of last accepted post-output_norm hidden state into %carry)
+  // 4. DFly2 carry + 65536-token rolling history save (~4 us copy of last accepted hidden + tokens into %carry)
   %done = scf.if %drafting -> (i64) {
     %accepted = scf.if %do_verify -> (ptr<@HalBuffer>) {
       scf.yield %committed : ptr<@HalBuffer>
@@ -1500,7 +1500,7 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
       scf.yield %metadata : ptr<@HalBuffer>
     }
     %wst = view.load %wrm_v[%sh_i] : view<128xi32> -> i32
-    %done_w = func.call @execute_4(%wst, %residual, %accepted, %carry, %origins) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %done_w = func.call @execute_5(%wst, %residual, %accepted, %carry, %origins, %tokens) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
     scf.yield %done_w : i64
   } else {
     scf.yield %target : i64
@@ -1525,7 +1525,7 @@ func.def public @chat_image_limits() -> (i64, i64, i64, i64, i64) {
 func.def public @capture_epoch(%state: buffer, %shape: i32, %count: i32, %plan: buffer) -> (buffer) {
   %o0 = index.constant 0 : offset
   %c0 = scalar.constant 0 : i32
-  %b = scalar.assume %count [range(%count, 1, 2048)] : i32
+  %b = scalar.assume %count [range(%count, 1, 4096)] : i32
   %s = index.cast %b : i32 to index
   %st = index.constant 48 : offset
   %len = index.scale %s, %st : index, offset -> offset
