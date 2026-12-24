@@ -31,8 +31,8 @@ global.rodata.def @policy = bytes("776569676874732e6c6f6f6d")
 // "<｜hy_end:opensource｜>"
 global.rodata.def @terminal = bytes("3cefbd9c68795f656e643a6f70656e736f75726365efbd9c3e")
 global.rodata.def @empty = bytes("")
-// "hy41-flash requires rows in [1,4], prefill <= 4096, context 128..1048576, draft_depth in [0,7]"
-global.rodata.def @unsupported = bytes("687934312d666c61736820726571756972657320726f777320696e205b312c345d2c2070726566696c6c203c3d20343039362c20636f6e74657874203132382e2e313034383537362c2064726166745f646570746820696e205b302c375d")
+// "hy41-flash requires rows in [1,4], prefill <= 8192, context 128..1048576, draft_depth in [0,7]"
+global.rodata.def @unsupported = bytes("687934312d666c61736820726571756972657320726f777320696e205b312c345d2c2070726566696c6c203c3d20383139322c20636f6e74657874203132382e2e313034383537362c2064726166745f646570746820696e205b302c375d")
 
 func.decl @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64, %drafting: i64) -> (buffer, buffer, buffer, buffer, buffer)
 
@@ -58,13 +58,13 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %c1_i64 = scalar.constant 1 : i64
   %c4_i64 = scalar.constant 4 : i64
   %c128_i64 = scalar.constant 128 : i64
-  %c4096_i64 = scalar.constant 4096 : i64
+  %c8192_i64 = scalar.constant 8192 : i64
   %c1m_i64 = scalar.constant 1048576 : i64
 
   %ok_r0 = scalar.cmpi uge, %rows, %c1_i64 : i64
   %ok_r1 = scalar.cmpi ule, %rows, %c4_i64 : i64
   %ok_r = scalar.andi %ok_r0, %ok_r1 : i1
-  %ok_p = scalar.cmpi ule, %prefill, %c4096_i64 : i64
+  %ok_p = scalar.cmpi ule, %prefill, %c8192_i64 : i64
   %min_c = scalar.cmpi uge, %context, %c128_i64 : i64
   %max_c = scalar.cmpi ule, %context, %c1m_i64 : i64
   %ok_c = scalar.andi %min_c, %max_c : i1

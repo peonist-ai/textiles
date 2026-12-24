@@ -123,7 +123,7 @@
         "rows": 4,
         "max_sessions": 4,
         "context_capacity": 65536,
-        "prefill_capacity": 4096,
+        "prefill_capacity": 8192,
         "max_tokens": 4096,
         "prefix_cache_capacity": 2,
         "session_cache_capacity": 0,

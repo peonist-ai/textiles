@@ -12,8 +12,8 @@ kernel.def export("hy41_engram_map") @hy41_engram_map(%spans: index) {
   %wave = index.constant 32 : index
   kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%wave, %c1, %c1) : index
 } launch(%t_arg: index, %s_arg: index, %meta: buffer, %tokens: buffer, %origins: buffer, %arena: buffer, %map: buffer, %scratch: buffer) {
-  %T = index.assume %t_arg [range(%t_arg, 1, 4096)] : index
-  %S = index.assume %s_arg [range(%s_arg, 1, 4096)] : index
+  %T = index.assume %t_arg [range(%t_arg, 1, 8192)] : index
+  %S = index.assume %s_arg [range(%s_arg, 1, 8192)] : index
   %o0 = index.constant 0 : offset
   %header = index.constant 16 : offset
   %history = index.constant 18247680 : offset
@@ -39,8 +39,8 @@ kernel.def export("hy41_engram_map") @hy41_engram_map(%spans: index) {
     %pos32 = view.load %plan[%s, 1] : view<[%S]x9xi32> -> i32
     %row32 = view.load %plan[%s, 3] : view<[%S]x9xi32> -> i32
     %start32 = view.load %plan[%s, 4] : view<[%S]x9xi32> -> i32
-    %length = scalar.assume %len32 [range(%len32, 1, 4096)] : i32
-    %begin32 = scalar.assume %start32 [range(%start32, 0, 4095)] : i32
+    %length = scalar.assume %len32 [range(%len32, 1, 8192)] : i32
+    %begin32 = scalar.assume %start32 [range(%start32, 0, 8191)] : i32
     %len = index.cast %length : i32 to index
     %start = index.cast %begin32 : i32 to index
     %base = index.mul %start, %c4 : index
@@ -107,8 +107,8 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
   %wave = index.constant 32 : index
   kernel.launch.config workgroups(%tokens, %c4, %c1) workgroup_size(%wave, %c1, %c1) : index
 } launch(%t_arg: index, %s_arg: index, %meta: buffer, %origins: buffer, %arena: buffer, %map: buffer, %scratch: buffer, %multipliers: buffer, %primes: buffer, %offsets: buffer, %requests: buffer) {
-  %T = index.assume %t_arg [range(%t_arg, 1, 4096)] : index
-  %S = index.assume %s_arg [range(%s_arg, 1, 4096)] : index
+  %T = index.assume %t_arg [range(%t_arg, 1, 8192)] : index
+  %S = index.assume %s_arg [range(%s_arg, 1, 8192)] : index
   %o0 = index.constant 0 : offset
   %header = index.constant 16 : offset
   %history = index.constant 18247680 : offset
@@ -140,7 +140,7 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
   %lane = kernel.workitem.id<x> : index
   %t32 = index.cast %t : index to i32
   %count = view.load %hdr[0] : view<4xi32> -> i32
-  %bounded = scalar.assume %count [range(%count, 0, 4096)] : i32
+  %bounded = scalar.assume %count [range(%count, 0, 8192)] : i32
   %live = index.cast %bounded : i32 to index
   %capacity = index.mul %T, %c16 : index
   %stride = index.add %capacity, %c1 : index
@@ -173,7 +173,7 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
     %local = scalar.subi %t32, %begin : i32
     %inside = scalar.cmpi ult, %local, %len : i32
     scf.if %inside {
-      %start32 = scalar.assume %begin [range(%begin, 0, 4095)] : i32
+      %start32 = scalar.assume %begin [range(%begin, 0, 8191)] : i32
       %packed = index.cast %start32 : i32 to index
       %base = index.madd %packed, %c3, %t : index
       %current = index.add %base, %c3 : index
@@ -186,7 +186,7 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
         %hash, %_valid = scf.for %j = [%c0 to %c3 step %c1](%h = %z64 : i64, %ok = %valid : i1) -> (i64, i1) unroll {
           %k = index.assume %j [range(%j, 0, 2)] : index
           %p = index.sub %current, %k : index
-          %pb = index.assume %p [range(%p, 0, 16383), lt(%p, %size)] : index
+          %pb = index.assume %p [range(%p, 0, 32767), lt(%p, %size)] : index
           %id = view.load %seq[%pb] : view<[%size]xi32> -> i32
           %mapped = scalar.cmpi sge, %id, %z32 : i32
           %keep = scalar.andi %ok, %mapped : i1
@@ -247,7 +247,7 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
         %tail = buffer.view %arena[%dest] : buffer -> view<3xi32>
         %j = index.assume %lane [range(%lane, 0, 2)] : index
         %p = index.sub %current, %j : index
-        %pb = index.assume %p [range(%p, 0, 16383), lt(%p, %size)] : index
+        %pb = index.assume %p [range(%p, 0, 32767), lt(%p, %size)] : index
         %id = view.load %seq[%pb] : view<[%size]xi32> -> i32
         view.store %id, %tail[%j] : i32, view<3xi32>
       }
@@ -274,8 +274,8 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
   kernel.return
 }
 
-config.decl @llm.tokens : %value: index where [range(%value, 1, 4096)]
-config.decl @llm.spans : %value: index where [range(%value, 1, 4096)]
+config.decl @llm.tokens : %value: index where [range(%value, 1, 8192)]
+config.decl @llm.spans : %value: index where [range(%value, 1, 8192)]
 
 command.def public @llm_engram_requests() launch(%weights: buffer, %metadata: buffer, %tokens: buffer, %origins: buffer, %arena: buffer, %requests: buffer) {
   %T = config.get @llm.tokens : index
