@@ -91,6 +91,29 @@ further requests wait. Do not set `HALOGEN_KV_SLOTS` above 4: it replaces that
 limit, and the kernels serve at most four lanes. The installer sets a default
 output limit of 8,192 tokens and a cap of 65,536 tokens.
 
+### Named conversations
+
+The `chat` preset reserves four named checkpoints (`checkpoint_capacity: 4`).
+These are separate from the four live lanes and the two automatic prefix
+checkpoints. `session_cache_capacity` stays at 0.
+
+Send `X-Halogen-Keep: NAME` with a chat request. Let the reply finish naturally.
+A reply cut off by `max_tokens` may not be kept. Check `/halogen/handles` for
+the name. To resume, send `X-Halogen-From: NAME` with the exact history,
+including the assistant's reasoning, followed by your new message.
+Check the `X-Halogen-From` response header: `used` means the server reused
+the checkpoint. For `unmatched` or `unknown`, it serves an ordinary request.
+
+Kept histories can hold memory until released. Four checkpoints do not
+guarantee space for four full 1M-token histories plus four live conversations.
+Delete unused names with `DELETE /halogen/handles/NAME`. Names are shared
+across clients and do not survive a restart in Loom mode. Keep the server
+private. See [Halogen's session guide](https://github.com/peonist-ai/halogen-flash-server/blob/main/docs/sessions.md).
+
+On a fresh, isolated server with no disk cache, run
+`python3 tools/test-nemochonk-handles.py --port 8731` from the repository
+root to check four keeps, serial and concurrent resumes, and cleanup.
+
 ### Cache retention
 
 The `chat` preset keeps **two prefix checkpoints** in memory in addition
