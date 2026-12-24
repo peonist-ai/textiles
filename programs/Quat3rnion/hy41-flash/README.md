@@ -96,10 +96,30 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
   ghcr.io/peonist-ai/halogen-flash-server:0.24.1
 ```
 
+### Prefix Caching & Disk Persistence
+
+The `chat` preset enables **two in-memory prefix checkpoints** (`prefix_cache_capacity=2`) across the 4 live lanes. Each checkpoint stores `~18.6 MB` of per-row recurrent + drafter state (`30` SWA 528-slot rings + Engram 3-token history + DFly2 DSA snapshot + `274 KB` carry) plus `16,896 B/token` of 12-layer paged DSA KV + IndexPool keys (`~118 MB` for a 5.8K prompt).
+
+Disk caching is off by default. To persist prefix checkpoints across server restarts, create a private local directory (`mkdir -m 0700 "$CACHE"`) outside the package and pass:
+
+```bash
+-v "$CACHE:/cache:rw" -e HALOGEN_CACHE_DIR=/cache -e HALOGEN_CACHE_DISK_GIB=64
+```
+
+Check `/cache` for `entries`, `prompt_tokens_saved`, `disk.persisted`, `disk.hits`, and `disk.restore_failed`. Prompts must exceed 4,096 tokens to create a prefix checkpoint.
+
 ## Verification (`halogen-flash-server:0.24.1`, AMD Strix Halo `gfx1151`)
 
-- **Native startup**: `rows=4`, `context=65536`, `prefill_capacity=8192`, `prefix_cache=on`, `draft_depth=7`, `call_format=hy4_xml`, `thinking=toggle` (`none`/`high`), ready in `7.4–8.0 s`.
+- **Native startup**: `rows=4`, `context=65536`, `prefill_capacity=8192`, `prefix_cache_capacity=2`, `draft_depth=7`, `call_format=hy4_xml`, `thinking=toggle` (`none`/`high`), ready in `7.4–8.0 s`. Verified with both default `HALOGEN_KV_SLOTS=4` and `HALOGEN_KV_SLOTS=2`.
 - **Functional (`verify_hy41_halogen.py` — ALL 6 SUITES PASSED on live `d=7`, `prefill_capacity=8192` server)**: `reasoning_effort` `none`/`high` split (`42`), OpenAI sampling (greedy parity, 5/5 distinct seeds + repeatability, `top_k=1`), XML tool calling (`none` and `high` + multi-turn tool response), 8-client concurrency (`30..44`), mid-stream cancellation recovery, prefix-cached 1,449-token passkey retrieval (`cached_tokens=1443`, `2.03s -> 0.19s`), and exact 4K / 8K / 16K / 24K passkey retrieval (`PASSKEY-51829`).
+- **Prefix & Disk Cache Retention (`HALOGEN_CACHE_DIR=/cache`, `HALOGEN_CACHE_DISK_GIB=16`)**:
+  - Cold `5,832`-token passkey prompt persisted `1` disk record (`118.1 MB`, `restore_failed=0`), repeated RAM hit reused `5,826/5,832` tokens (`99.9%`) in `0.21 s` with exact SHA-256 response parity.
+  - Full container restart restored from disk in **`11.58 ms`** (`118.0 MB`, `disk.hits=1`, `restore_failed=0`, `5,826/5,832` cached) with **exact bitwise SHA-256 response parity** against the cold run.
+  - 4-lane concurrent prefix + disk cache (`initial`, `follow`, `mixed` with dropped reasoning on lane 3 triggering a `9.22 ms` disk restore, `intact`): **16/16 PASS** (`77,930` prompt tokens saved, `75.9%` draft acceptance, `restore_failed=0`, zero container log errors).
+- **BetterBench `--quick` (`BetterBench 26.12.1.1`, `halogen-flash-server:0.24.1`, `temp=0.7`, cold nonce, `draft_depth=7`, `prefill_capacity=8192`, 0 GPU/Loom errors across all 290 requests)**:
+  - **Single-stream combined**: **`31.7 tok/s`** median (`file_edit 36.0`, `json 33.6`, `code 32.5`, `math 32.2`, `summarization 31.0`, `reasoning 30.3`, `chat 29.4`, `prose 27.2`), TTFT p50 **`348 ms`**, update p50 **`61.2–62.3 ms`**, **`1.72–2.50 tok/update`**.
+  - **Concurrency sweep (48/48 OK per level)**: **C1 `29.8`**, **C2 `39.4`**, **C4 `52.8`**, **C8 `53.0` agg tok/s**.
+  - **Cold prefill sweep**: `1,512t` **`797.3`**, `5,942t` **`858.1`**, `11,806t` **`966.4`** (99% high `976.5`), `23,516t` **`967.2`** (99% high `972.5`), `47,110t` **`940.6 tok/s`** (99% high `951.8`).
 - **Measured End-to-End Throughput & Acceptance Rates (`bb8879e` baseline -> Stage-6.3 -> Stage-7.6 shipped, `halogen-flash-server:0.24.1`):**
 
 | Workload | Baseline (`bb8879e`) | Shipped `d=0` | Prior Stage-6.3 `d=7` (`f540944`) | **Shipped `d=7` (Stage-7.6)** | Speedup vs `d=0` |
