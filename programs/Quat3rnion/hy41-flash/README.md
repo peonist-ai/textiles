@@ -1,4 +1,4 @@
-# Hy4.1-Flash (INT4-g128 + Q4_0 + FP8-128 + Pre-Tiled BF16 + DFly2.1 + Engram)
+# Hy4.1-Flash (INT4-g128 + Q4_0 + LDS12-HT5 + Pre-Tiled BF16 + DFly2.1 + Engram)
 
 Loom 0.3.0 program package targeting `tencent/Hy4.1-flash`
 (`0db369642c550cab91645d0c4a6bc1739da2ac0c`) and its official calibrated
@@ -19,10 +19,10 @@ including a hybrid **6-gram/4-gram + Q4_0 DFly2.1** block-parallel speculative d
   - **30 SWA layers**: 64 heads, MLA with 512-token causal sliding window (`window_size=[511, 0]`),
     RoPE base `10,000`, stored in speculation-safe 528-slot per-row recurrent rings
     (512 window + 16 rollback headroom).
-  - **Dual-representation dense & attention weights (`dense.safetensors` `4.1 GiB` decode + `dense_pf.safetensors` `12.0 GiB` prefill):**
-    - **Decode / verify (`T <= 16`)**: Quality-verified **`q4_go_sh_qb_lm`** mix (`-2.48 GB/tok` vs FP8):
+  - **Dual-representation dense & attention weights (`dense.safetensors` `3.6 GiB` decode + `dense_pf.safetensors` `12.0 GiB` prefill):**
+    - **Decode / verify (`T <= 16`)**: Quality-verified **`Q4_0` + `LDS12-HT5`** mix (`-2.99 GB/tok` vs FP8):
       - `Q4_0` (group-32, F16 scales) on `blk.1..41` `attn_q_b`, `attn_gate`, `attn_o`, `sh_gate`/`sh_up`/`sh_down`, and `lm_head` (`io.safetensors`, `909 MiB`).
-      - Protected block-128×128 `FP8_E4M3` + BF16 scales on `blk.0.*` (dense first layer), `attn_q_a`, `routed_down`/`routed_up`, `idx_q`, and Engram `v`/`k` projections; per-group-128 `FP8_E4M3` on `attn_kv_b`.
+      - **Exact-Viterbi 12-bit LDS-LUT Hadamard-Transform Trellis (`LDS12-HT5`, `5.0 bpw`, `28.19 dB` overall SNR, `-507.2 MB/tok` vs FP8)** replacing ALL 5 remaining 8-bit (`FP8`) hot decode weight families (`attn_kv_b` split into `kv_b_k` WHT64 + `kv_b_v` WHT128, `routed_down`/`routed_up`, `blk.0.*`, `attn_q_a`, `idx_q`, and Engram `v`/`k` projections), using a shared 4,096-entry exact inverse-CDF `N(0,1)` Gaussian codebook in LDS (`16 KB` f32 for GEMV/MLA, `8 KB` f16 for WMMA16), shared `su128`/`su64` WHT signs, and L2-optimal per-row `F32` scales.
       - BF16/F32 on `attn_kv_a`, `router_w`, `idx_k`, `idx_head_w`, iHC gates, and RMSNorm weights.
     - **Prefill (`T >= 17`, `prefill_capacity=4096`)**: Pre-tiled `n16` BF16 weights (`dense_pf.safetensors`)
       for 46.2 TF/s 8-wave double-buffered LDS BF16 GEMMs and head-major BF16 MLA (`kv_b_k`/`kv_b_v`).
@@ -36,7 +36,7 @@ including a hybrid **6-gram/4-gram + Q4_0 DFly2.1** block-parallel speculative d
     - 65,536-token rolling history ring inside per-row carry state (`274,432 B/row`, prefix-cache safe).
     - **6-gram hit** proposes up to 7 tokens and **4-gram hit** proposes up to 6 tokens in `<20 µs`, skipping DFly2 weights entirely (including dead-token-skipping `kv_a`/`kv_b` kernels).
     - **N-gram miss** runs Q4_0 DFly2.1 (5 Gated-MLA + SwiGLU layers reusing target DSA KV layers `[25, 29, 33, 37, 41]`, `fuse012` MTP fusion, Q4_0 `dfly.lm_head`, rank-128 INT4-g128 `logit_correction`, `confidence_head` gating at `0.50`, `DFLY_MAX_K=3`, and shared-noise Gumbel verification).
-  - **Total resident weights**: `91.7 GiB` (including `12.0 GiB` pre-tiled BF16 prefill shard and `683 MiB` Q4_0 DFly2.1 draft head; `~7.16 GB/tok` active decode traffic at `T=1`).
+  - **Total resident weights**: `91.2 GiB` (including `12.0 GiB` pre-tiled BF16 prefill shard and `683 MiB` Q4_0 DFly2.1 draft head; `~6.45 GB/tok` active decode traffic at `T=1`).
 
 ## Kernel Optimizations (`gfx1151`, 40 CUs, ~215 GB/s DRAM, 54.3 TF/s BF16 Peak)
 
@@ -47,21 +47,23 @@ including a hybrid **6-gram/4-gram + Q4_0 DFly2.1** block-parallel speculative d
   - Coalesced tile-major 128-route Register-B INT4 MoE WMMA (`hy41_moe_{gu,dn}_wmma128_perm`, **38–40 TF/s** including INT4 dequant + SwiGLU) + `command.concurrent` overlap with shared expert down-projection.
   - Lossless BF16 4-stream iHC (`hy41_hc_gates_bf16_{8,4}`, `hy41_hc_reduce_rmsnorm_bf16`, `hy41_post_norm_hc_post_bf16`, `hy41_engram_gate_add_bf16`, 2.0–3.0× faster).
 - **Decode & Speculative Verify (`T = 1..16`):**
-  - `T=1` (`d=0`): `16/16` `hy41_q4_gemv_mt1` (**`226.1 GB/s`** cold on `lm_head`), `16/16` FP8 ALU `hy41_gemv_fp8_128_alu` / `k4_1row_alu16`, coalesced zero-LDS INT4 MoE `hy41_moe_{gu,dn}_c_v4` (**`224 GB/s`**), and **Split-K Flash-Decoding** (`hy41_mla_attn_swa_splitk_dec` 8 splits = **2.15×**, `hy41_mla_attn_dsa_splitk_dec` 16 splits = **4.44×** at long context).
-  - `T=5..16` (`d=7` / `p4`): 100%-coalesced 64B-cacheline `f16` WMMA16 kernels reading weights ONCE across tokens:
+  - `T=1..4` (`d=0` / `p4`): `16/16` `hy41_q4_gemv_mt{1,2_live,4_live}` (**`226.1 GB/s`** cold on `lm_head`), **LDS12-HT5** 8-row/WG 16 KB f32 LDS-LUT GEMV (`hy41_ht5_lds12_mt{1,2_live,4_live}` hitting `185–207 GB/s` cold, **1.51–1.61× faster than FP8**), **LDS12-HT5 MLA** (`hy41_mla_absorb_k_ht5_lds12_{v1,mt2,mt4,mt8}` **2.26× faster than FP8**, `hy41_mla_expand_v_gate_ht5_lds12_{v1,mt2,mt4,mt8}` **1.22× faster**), **4 fused WHT128/WHT64 producers** (`hy41_hc_reduce_rmsnorm_wht128_bf16`, `hy41_mla_rope_wht64`, `hy41_mla_splitk_merge_wht128`, `hy41_moe_merge_v2_wht128`) eliminating **209 of 227** WHT launches/token, coalesced zero-LDS INT4 MoE `hy41_moe_{gu,dn}_c_v4` (**`224 GB/s`**), and **Split-K Flash-Decoding** (`hy41_mla_attn_swa_splitk_dec` 8 splits = **2.15×**, `hy41_mla_attn_dsa_splitk_dec` 16 splits = **4.44×** at long context).
+  - `T=5..16` (`d=7` verify): 100%-coalesced 64B-cacheline `f16` WMMA16 kernels reading weights ONCE across tokens:
     - `hy41_q4_gemm_wmma16_coal` (`13 KB` LDS, 4 WGs/CU; `lm_head` **`3.67 ms -> 1.22 ms`, 3.00× faster**, `181 GB/s` cold) and `_r16` (`8.7 KB` LDS, 7 WGs/CU for `M <= 3072`).
-    - `hy41_gemm_fp8_128_wmma16_coal` (bit-exact unscaled E4M3->F16 WMMA16, scaled once per K=128 block: **`538 -> 325 µs`, 1.65× faster**).
-    - Coalesced grouped MoE `hy41_moe_gu_c_grp8` (`221.7 GB/s`) + `hy41_moe_dn_c_grp4` (`218.2 GB/s`), Split-K=4 DSA verify, and multi-token live-skipping `mla_absorb_k_fp8_mt` / `mla_expand_v_gate_fp8_mt` / `gemv_bf16_mt8_live`.
+    - `hy41_ht5_lds12_wmma16_coal` (`21.2 KB` LDS including `8 KB` f16 codebook = 3 WGs/CU, zero hash multiplies: **`325 -> 196 µs`, 1.66× faster than FP8 WMMA16**).
+    - Coalesced grouped MoE `hy41_moe_gu_c_grp8` (`221.7 GB/s`) + `hy41_moe_dn_c_grp4` (`218.2 GB/s`), Split-K=4 DSA verify, and multi-token live-skipping `gemv_bf16_mt8_live`.
 
 ## Quantization Quality vs Stock `tencent/Hy4.1-flash-INT4` (`bb8879e`)
 
-Evaluated end-to-end in `halogen-flash-server:0.24.1` across 16 diverse passages (512 exact full-vocab PPL positions, 256 exact Top-1 positions, 32 top-16 KL positions):
+Evaluated end-to-end in `halogen-flash-server:0.24.1` across 16 diverse passages (512 exact full-vocab PPL positions, 256 exact Top-1 positions, 32 top-16 KL positions) forcing true decode-path weights (`Q4_0` `blk.1..41` + `Q4_0` `lm_head` + candidate `FP8`/`HT5`/`HT4`/`HT3`):
 
-| Variant | Perplexity | ΔPPL | ΔNLL | Top-1 Agreement | Top-5 Agreement | KL(`stock ‖ cand`) median / mean / p95 |
-|---|---:|---:|---:|---:|---:|---:|
-| Stock (`bb8879e`, BF16 dense/kv_b/lm_head) | 75.5746 | — | — | — | — | — |
-| Stage-3 (`88e961f`, FP8 dense + FP8-g128 `kv_b`) | 75.3272 | -0.327% | -0.00328 | 92.19% (236/256) | 100.0% (32/32) | 0.0145 / 0.1169 / — |
-| **Stage-5.3 (`q4_go_sh_qb_lm` + BF16 prefill + BF16 iHC, shipped)** | **75.7948** | **+0.291%** | **+0.00291** | **94.53%** (242/256) | **100.0%** (32/32) | **0.0056 / 0.0188 / 0.0934** (98.99% mass) |
+| Variant | Active Decode Δ | Perplexity | ΔPPL | ΔNLL | Top-1 Agreement | Top-5 Agreement | KL(`stock ‖ cand`) med / mean / p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stock (`bb8879e`, BF16 dense/kv_b/lm_head) | — | 76.1618 | — | — | — | — | — |
+| Stage-5.3 (`d869e90`, FP8 hot layers + Q4_0) | 0 MB | 74.2471 | -2.514% | -0.02546 | 88.28% (226/256) | 96.9% (31/32) | 0.0447 / 0.5260 / 2.483 |
+| **Stage-6 All-HT5 LDS12 (shipped, live GPU kernels)** | **-507.2 MB** | **75.8571** | **-0.400%** | **-0.00401** | **87.50%** (224/256) | **100.0%** (32/32) | **0.0496 / 0.4491 / 2.249** (98.13% mass) |
+| Stage-6 `kv_b` HT4 + rest HT5 (LDS12, A/B rejected) | -573.3 MB | 80.3250 | +5.466% | +0.05322 | 87.50% (224/256) | 96.9% (31/32) | 0.0806 / 0.5257 / 1.876 |
+| `kv_b` HT3 / `routed` HT3 (sweep rejected) | -330 / -242 MB | — | — | — | 81.25% / 84.77% | — | too lossy |
 
 ## Weight Preparation
 
@@ -92,20 +94,18 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
 
 - **Native startup**: `rows=4`, `context=65536`, `prefill_capacity=4096`, `prefix_cache=on`, `draft_depth=7`, `call_format=hy4_xml`, `thinking=toggle` (`none`/`high`), ready in `5.2–7.8 s`.
 - **Functional (`verify_hy41_halogen.py` — ALL PASSED on live `d=7` server)**: `reasoning_effort` `none`/`high` split (`42`), OpenAI sampling (greedy parity, 5/5 distinct seeds + repeatability, `top_k=1`), XML tool calling (`none` and `high` + multi-turn tool response), 8-client concurrency (`30..44`), mid-stream cancellation recovery, prefix-cached 1,449-token passkey retrieval (`cached_tokens=1443`, `2.36s -> 0.29s`), and 2.4K / 3.9K / 4.5K passkey retrieval (`PASSKEY-84219` exact on both `d=0` and `d=7`).
-- **Measured End-to-End Throughput (`bb8879e` baseline -> Stage-3 `88e961f` -> Stage-5.3 shipped):**
+- **Measured End-to-End Throughput (`bb8879e` baseline -> Stage-5.3 FP8 -> Stage-6 LDS12-HT5 shipped):**
 
-| Workload | Baseline (`bb8879e`) | Stage-3 (`88e961f`, `d=1`) | Stage-5.3 (`d=0`) | Stage-5.3 (`d=7`, shipped) | Acceptance (`d=7`) |
+| Workload | Baseline (`bb8879e`) | Stage-5.3 FP8 (`d=0`) | Stage-6 LDS12-HT5 (`d=0`) | Stage-5.3 FP8 (`d=7`) | Stage-6 LDS12-HT5 (`d=7`, shipped) |
 |---|---:|---:|---:|---:|---:|
-| `p1` prose (256 tok) | 8.43 tok/s | 21.55 tok/s | **22.19 tok/s** | 18.81 tok/s | 27.3% (102/374) |
-| `p1` code (256 tok) | 8.43 tok/s | 24.98 tok/s | 22.20 tok/s | **31.40 tok/s** | 64.4% (168/261) |
-| `p1` json (256 tok) | — | — | 22.19 tok/s | **29.15 tok/s** | 54.9% (162/295) |
-| `p1` repeat_edit (175 tok) | 8.43 tok/s | 27.48 tok/s | 21.31 tok/s | **49.64 tok/s** | 91.2% (146/160) |
-| `p1` long_copy (256 tok) | — | — | 21.22 tok/s | **47.15 tok/s** | 89.1% (212/238) |
-| `p4` concurrent (4×192 tok) | 19.26 agg | 38.56 agg | **47.16 agg** (11.79/s) | 40.56–43.27 agg | — |
-| Prefill 2.4K (2,539 tok) | 42.3 tok/s | 315.4 tok/s | **722.8 tok/s** (3.51s) | 708.3 tok/s (3.58s) | — |
-| Prefill 3.9K (3,914 tok) | — | — | **887.8–906.6 tok/s** (4.31–4.41s) | 881.0 tok/s (4.44s) | — |
-| Prefill 4.5K (4,539 tok) | — | — | 853.1 tok/s (5.32s) | **855.9 tok/s** (5.30s) | — |
-| Prefill 4.0K diverse (3,894 tok) | — | — | 855.9 tok/s (4.55s) | **866.0 tok/s** (4.50s) | — |
+| `p1` prose (256 tok) | 8.43 tok/s | 22.19 tok/s | **22.82–22.94 tok/s** | 18.81 tok/s | 19.88 tok/s |
+| `p1` code (256 tok) | 8.43 tok/s | 22.20 tok/s | **22.90–23.13 tok/s** | 31.40 tok/s | **32.60 tok/s** |
+| `p1` json (256 tok) | — | 22.19 tok/s | — | 29.15 tok/s | **31.18 tok/s** |
+| `p1` repeat_edit (256 tok) | 8.43 tok/s | 21.31 tok/s | — | 49.64 tok/s (175t) | **38.44 tok/s** (256t) |
+| `p1` long_copy (256 tok) | — | 21.22 tok/s | — | 47.15 tok/s | **55.65 tok/s** |
+| `p4` concurrent (4×192 tok) | 19.26 agg | 47.16 agg (11.79/s) | **49.73–50.05 agg** (12.51/s) | 40.56–43.27 agg | 40.45–43.70 agg |
+| Prefill 2.4K (2,549 tok) | 42.3 tok/s | 722.8 tok/s | **606.6–623.6 tok/s** | 708.3 tok/s | 623.6 tok/s |
+| Prefill 3.9K (3,924 tok) | — | 887.8–906.6 tok/s | **872.0–890.8 tok/s** | 881.0 tok/s | — |
 
 - **Hardware Roofline Notes (`gfx1151`, 215 GB/s DRAM, 54.3 TF/s sustained BF16):**
   - *Compute*: `hy41_gemm_bf16_lds_8w_k32` reaches `46.2 TF/s` (85% of the `54.3 TF/s` sustained silicon ceiling; INT8 WMMA is unsupported by Loom on `gfx1151`).

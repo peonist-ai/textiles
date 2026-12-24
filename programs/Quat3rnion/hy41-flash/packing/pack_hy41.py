@@ -15,11 +15,13 @@ Also exposes pure-NumPy reference implementations used by GPU kernel verificatio
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
 import shutil
 import struct
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -236,6 +238,193 @@ def tile_kv_b_bf16(w_f32: np.ndarray, n_heads: int) -> Tuple[np.ndarray, np.ndar
     return k_pt, v_pt
 
 
+# ---- Exact 12-bit Viterbi LDS12-HT5 / HT4 Hadamard-Transform Trellis Codec ----
+
+def make_ht12_codebook() -> Tuple[np.ndarray, np.ndarray]:
+    """Deterministic 4096-entry exact inverse-CDF N(0,1) Gaussian codebook (f32 + f16)."""
+    n_states = 4096
+    qs = np.empty(n_states, dtype=np.float64)
+    inv_s2 = 1.0 / math.sqrt(2.0)
+    for i in range(n_states):
+        u = (i + 0.5) / n_states
+        lo, hi = -6.0, 6.0
+        for _ in range(50):
+            mid = 0.5 * (lo + hi)
+            if 0.5 * math.erfc(-mid * inv_s2) < u:
+                lo = mid
+            else:
+                hi = mid
+        qs[i] = 0.5 * (lo + hi)
+    perm = np.random.default_rng(0x517CC1B7).permutation(n_states)
+    cb_f32 = np.ascontiguousarray(qs[perm].astype(np.float32))
+    cb_f16 = np.ascontiguousarray(cb_f32.astype(np.float16))
+    return cb_f32, cb_f16
+
+
+def make_ht12_shared_signs() -> Tuple[np.ndarray, np.ndarray]:
+    """Shared deterministic +-1 signs for 128-point (su128) and 64-point (su64) WHT."""
+    su128 = np.random.default_rng(0x48543132).choice(np.array([-1.0, 1.0], dtype=np.float32), size=128)
+    su64 = np.random.default_rng(0x48543036).choice(np.array([-1.0, 1.0], dtype=np.float32), size=64)
+    return np.ascontiguousarray(su128), np.ascontiguousarray(su64)
+
+
+def wht_block_np(x: np.ndarray, block: int) -> np.ndarray:
+    orig = x.shape
+    y = x.reshape(-1, block).astype(np.float64, copy=True)
+    step = 1
+    while step < block:
+        y = y.reshape(-1, block // (2 * step), 2, step)
+        a, b = y[:, :, 0, :].copy(), y[:, :, 1, :].copy()
+        y[:, :, 0, :], y[:, :, 1, :] = a + b, a - b
+        y = y.reshape(-1, block)
+        step *= 2
+    return (y * (1.0 / math.sqrt(block))).reshape(orig).astype(np.float32)
+
+
+def pack_ht_msb_u32(codes_u8: np.ndarray, bits: int) -> np.ndarray:
+    """Pack [..., K] symbol indices MSB-first into [..., K*bits//32] uint32."""
+    orig = codes_u8.shape
+    k = orig[-1]
+    assert (k * bits) % 32 == 0
+    flat = codes_u8.reshape(-1, k).astype(np.uint32)
+    n = flat.shape[0]
+    n_words = (k * bits) // 32
+    mask = np.uint32((1 << bits) - 1)
+    if bits == 4:
+        g = (flat & mask).reshape(n, n_words, 8)
+        words = np.zeros((n, n_words), dtype=np.uint32)
+        for j in range(8):
+            words |= g[:, :, j] << np.uint32(28 - 4 * j)
+    else:
+        assert k % 32 == 0
+        n_blk = k // 32
+        g = (flat & mask).reshape(n, n_blk, 32)
+        w_blk = np.zeros((n, n_blk, bits), dtype=np.uint32)
+        for j in range(32):
+            b0 = j * bits
+            w0 = b0 >> 5
+            rem = b0 & 31
+            sym = g[:, :, j]
+            if rem + bits <= 32:
+                w_blk[:, :, w0] |= sym << np.uint32(32 - rem - bits)
+            else:
+                hi_bits = 32 - rem
+                lo_bits = bits - hi_bits
+                w_blk[:, :, w0] |= sym >> np.uint32(lo_bits)
+                w_blk[:, :, w0 + 1] |= (sym & np.uint32((1 << lo_bits) - 1)) << np.uint32(32 - lo_bits)
+        words = w_blk.reshape(n, n_words)
+    return np.ascontiguousarray(words.reshape(*orig[:-1], n_words), dtype=np.uint32)
+
+
+def decode_ht12_np(codes_u8: np.ndarray, bits: int, cb_f32: np.ndarray) -> np.ndarray:
+    orig = codes_u8.shape
+    k = orig[-1]
+    flat = codes_u8.reshape(-1, k)
+    n = flat.shape[0]
+    mask = np.uint32((1 << bits) - 1)
+    st = np.zeros(n, dtype=np.uint32)
+    out = np.empty((n, k), dtype=np.float32)
+    for t in range(k):
+        st = ((st << np.uint32(bits)) | (flat[:, t].astype(np.uint32) & mask)) & np.uint32(0xFFF)
+        out[:, t] = cb_f32[st]
+    return out.reshape(orig)
+
+
+def _viterbi_ht12_cpu(rows: np.ndarray, cb_f32: np.ndarray, bits: int) -> np.ndarray:
+    """Exact 12-bit global-optimal Viterbi CPU fallback (matches ht12_viterbi_hip.hip)."""
+    n_rows, length = rows.shape
+    k_sym = 1 << bits
+    k_h = 4096 >> bits
+    k_g = k_h >> bits
+    cb_mat = cb_f32.reshape(k_sym, k_h)
+    h_hi = np.arange(k_h, dtype=np.int32) >> bits
+    prev_idx = (np.arange(k_sym, dtype=np.int32)[:, None] * k_g) + h_hi[None, :]
+    codes = np.empty((n_rows, length), dtype=np.uint8)
+    trace = np.empty((length, k_h), dtype=np.uint8)
+    for r in range(n_rows):
+        x = rows[r]
+        dp = np.full(k_h, 1e30, dtype=np.float32)
+        dp[0] = 0.0
+        for t in range(length):
+            diff = x[t] - cb_mat
+            cand = dp[prev_idx] + diff * diff
+            best_p = np.argmin(cand, axis=0)
+            dp = cand[best_p, np.arange(k_h)]
+            trace[t] = best_p.astype(np.uint8)
+            if (t & 63) == 63:
+                dp -= dp[0]
+        cur_h = int(np.argmin(dp))
+        for t in range(length - 1, -1, -1):
+            codes[r, t] = cur_h & (k_sym - 1)
+            p = int(trace[t, cur_h])
+            cur_h = p * k_g + (cur_h >> bits)
+    return codes
+
+
+class HT12Encoder:
+    """Exact 12-bit Viterbi LDS12-HT5 encoder (auto-uses HIP GPU library if available)."""
+
+    def __init__(self, hip_lib: Path | None = None):
+        self.cb_f32, self.cb_f16 = make_ht12_codebook()
+        self.su128, self.su64 = make_ht12_shared_signs()
+        self.lib = None
+        if hip_lib is None:
+            cand = Path(__file__).resolve().parent / "libht12_viterbi_hip.so"
+            hip_src = Path(__file__).resolve().parent / "ht12_viterbi_hip.hip"
+            if not cand.exists() and hip_src.exists() and shutil.which("hipcc"):
+                try:
+                    subprocess.run(
+                        ["hipcc", "-O3", "-shared", "-fPIC", str(hip_src), "-o", str(cand)],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+            if cand.exists():
+                hip_lib = cand
+        if hip_lib is not None and hip_lib.exists():
+            lib = ctypes.CDLL(str(hip_lib))
+            lib.ht12_viterbi_hip_rows.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.ht12_viterbi_hip_rows.restype = ctypes.c_int
+            self.lib = lib
+
+    def encode(self, w_f32: np.ndarray, bits: int = 5, block: int = 128) -> Tuple[np.ndarray, np.ndarray]:
+        orig = w_f32.shape
+        k = orig[-1]
+        assert k % block == 0 and (k * bits) % 32 == 0
+        su = self.su128 if block == 128 else self.su64
+        su_full = np.tile(su, k // block)
+        flat = np.asarray(w_f32, dtype=np.float32).reshape(-1, k)
+        n = flat.shape[0]
+        w_rot = np.ascontiguousarray(wht_block_np(flat * su_full[None, :], block), dtype=np.float32)
+        rms = np.sqrt(np.mean(w_rot.astype(np.float64) ** 2, axis=1)).astype(np.float32)
+        alive = rms > np.float32(1e-12)
+        rms_safe = np.where(alive, rms, np.float32(1.0))
+        w_norm = np.ascontiguousarray(np.where(alive[:, None], w_rot / rms_safe[:, None], 0.0), dtype=np.float32)
+        if self.lib is not None:
+            codes_u8 = np.empty((n, k), dtype=np.uint8)
+            rc = self.lib.ht12_viterbi_hip_rows(
+                w_norm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                self.cb_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                codes_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                n, k, bits,
+            )
+            assert rc == 0, f"ht12_viterbi_hip_rows failed rc={rc}"
+        else:
+            codes_u8 = _viterbi_ht12_cpu(w_norm, self.cb_f32, bits)
+        dec = decode_ht12_np(codes_u8, bits, self.cb_f32)
+        num = np.sum(w_rot.astype(np.float64) * dec.astype(np.float64), axis=1)
+        den = np.sum(dec.astype(np.float64) ** 2, axis=1)
+        sv_opt = np.where(alive & (den > 1e-12), num / np.maximum(den, 1e-12), 0.0).astype(np.float32)
+        packed = pack_ht_msb_u32(codes_u8, bits).view(np.int32).reshape(*orig[:-1], (k * bits) // 32)
+        scales = sv_opt.reshape(*orig[:-1])
+        return np.ascontiguousarray(packed), np.ascontiguousarray(scales)
+
+
 def dequantize_fp8_128x128(codes_u8: np.ndarray, scales_bf16: np.ndarray) -> np.ndarray:
     m, k = codes_u8.shape
     w = e4m3fn_to_f32(codes_u8).reshape(m // 128, 128, k // 128, 128)
@@ -379,6 +568,38 @@ def pack_q4_0(db: HFSourceDB, writer: SafetensorsWriter, src_key: str, dst_stem:
     writer.add(f"{dst_stem}.q4_scales", scales, "F16")
     if pf_writer is not None:
         pf_writer.add(f"{dst_stem}.bf16_pt", tile_bf16_n16(w), "BF16")
+
+
+def pack_ht5_dense(
+    db: HFSourceDB, enc: HT12Encoder, writer: SafetensorsWriter, src_key: str, dst_stem: str,
+    pf_writer: SafetensorsWriter | None = None,
+) -> None:
+    w = read_weight_f32(db, src_key)
+    codes, scales = enc.encode(w, bits=5, block=128)
+    writer.add(f"{dst_stem}.ht5_codes", codes, "I32")
+    writer.add(f"{dst_stem}.ht5_scales", scales, "F32")
+    if pf_writer is not None:
+        pf_writer.add(f"{dst_stem}.bf16_pt", tile_bf16_n16(w), "BF16")
+
+
+def pack_ht5_kvb(
+    db: HFSourceDB, enc: HT12Encoder, writer: SafetensorsWriter, src_key: str, blk_stem: str,
+    n_heads: int, pf_writer: SafetensorsWriter | None = None,
+) -> None:
+    w = db.read_f32(src_key)
+    w3 = w.reshape(n_heads, 448, 512)
+    k_nope = np.ascontiguousarray(w3[:, :192, :].transpose(0, 2, 1))
+    v_proj = np.ascontiguousarray(w3[:, 192:448, :])
+    ck, sk = enc.encode(k_nope, bits=5, block=64)
+    cv, sv = enc.encode(v_proj, bits=5, block=128)
+    writer.add(f"{blk_stem}.kv_b_k.ht5_codes", ck, "I32")
+    writer.add(f"{blk_stem}.kv_b_k.ht5_scales", sk, "F32")
+    writer.add(f"{blk_stem}.kv_b_v.ht5_codes", cv, "I32")
+    writer.add(f"{blk_stem}.kv_b_v.ht5_scales", sv, "F32")
+    if pf_writer is not None:
+        k_pt, v_pt = tile_kv_b_bf16(w, n_heads)
+        pf_writer.add(f"{blk_stem}.kv_b_k.bf16_pt", k_pt, "BF16")
+        pf_writer.add(f"{blk_stem}.kv_b_v.bf16_pt", v_pt, "BF16")
 
 
 def pack_fp8_or_quant(db: HFSourceDB, writer: SafetensorsWriter, src_key: str, dst_stem: str, pf_writer: SafetensorsWriter | None = None) -> None:
@@ -548,13 +769,18 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False, skip_exper
     w_io.add("engram.offsets", offsets, "I64")
     w_io.close()
 
-    # 2 & 3. dense.safetensors (Q4_0 on blk.1..41 attn_gate/o/q_b/sh_*; FP8 on protected blk.0/routed/q_a/idx_q/engram)
+    # 2 & 3. dense.safetensors (Q4_0 on blk.1..41 attn_gate/o/q_b/sh_*; LDS12-HT5 on blk.0/kv_b/routed/q_a/idx_q/engram)
     #      + dense_pf.safetensors (n16 pre-tiled BF16 for all 128-aligned dense & MLA kv_b prefill!)
     dense_path = param_dir / "dense.safetensors"
     pf_path = param_dir / "dense_pf.safetensors"
-    print(f"[2-3/6] Writing {dense_path} + {pf_path} ...")
+    print(f"[2-3/6] Writing {dense_path} (LDS12-HT5 + Q4_0) + {pf_path} ...")
+    ht_enc = HT12Encoder()
     w_dense = SafetensorsWriter(dense_path)
     w_pf = SafetensorsWriter(pf_path)
+    w_dense.add("ht12.cb_f32", ht_enc.cb_f32, "F32")
+    w_dense.add("ht12.cb_f16", ht_enc.cb_f16, "F16")
+    w_dense.add("ht12.su128", ht_enc.su128, "F32")
+    w_dense.add("ht12.su64", ht_enc.su64, "F32")
     for l in range(N_LAYERS):
         p = f"model.layers.{l}"
         b = f"blk.{l}"
@@ -568,16 +794,16 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False, skip_exper
         w_dense.add(f"{b}.ffn_norm.weight", db.read_bf16_u16(f"{p}.post_attention_layernorm.weight"), "BF16")
         post_ffn_key = f"{p}.mlp.post_fc2_norm.weight" if l == 0 else f"{p}.mlp.combine_output_norm.weight"
         w_dense.add(f"{b}.post_ffn_norm.weight", db.read_bf16_u16(post_ffn_key), "BF16")
-        pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_a_proj.weight", f"{b}.attn_q_a", w_pf)
+        pack_ht5_dense(db, ht_enc, w_dense, f"{p}.self_attn.q_a_proj.weight", f"{b}.attn_q_a", w_pf)
         w_dense.add(f"{b}.attn_q_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_layernorm.weight"), "BF16")
         w_dense.add(f"{b}.attn_kv_a.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_proj_with_mqa.weight"), "BF16")
         w_dense.add(f"{b}.attn_kv_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_layernorm.weight"), "BF16")
-        pack_fp8_g128(db, w_dense, f"{p}.self_attn.kv_b_proj.weight", f"{b}.attn_kv_b", w_pf, n_heads=n_heads)
+        pack_ht5_kvb(db, ht_enc, w_dense, f"{p}.self_attn.kv_b_proj.weight", b, n_heads, w_pf)
         w_dense.add(f"{b}.attn_sinks.weight", db.read_f32(f"{p}.self_attn.learnable_sink_param"), "F32")
         if l == 0:
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b", w_pf)
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate", w_pf)
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.o_proj.weight", f"{b}.attn_o", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.self_attn.o_proj.weight", f"{b}.attn_o", w_pf)
         else:
             pack_q4_0(db, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b", w_pf)
             pack_q4_0(db, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate", w_pf)
@@ -590,29 +816,29 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False, skip_exper
             w_dense.add(f"{b}.idx_comp_g.weight", db.read_f32(f"{ci}.key_gate_projection.weight"), "F32")
             w_dense.add(f"{b}.idx_comp_ape.weight", db.read_f32(f"{ci}.intra_group_ape"), "F32")
             w_dense.add(f"{b}.idx_comp_norm.weight", db.read_f32(f"{ci}.key_norm.weight"), "F32")
-            pack_fp8_or_quant(db, w_dense, f"{ci}.query_projection.weight", f"{b}.idx_q", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{ci}.query_projection.weight", f"{b}.idx_q", w_pf)
             w_dense.add(f"{b}.idx_head_w.weight", db.read_bf16_u16(f"{ci}.head_weight_projection.weight"), "BF16")
         if l == 0:
-            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.gate_proj.weight", f"{b}.ffn_gate", w_pf)
-            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.up_proj.weight", f"{b}.ffn_up", w_pf)
-            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.down_proj.weight", f"{b}.ffn_down", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.mlp.gate_proj.weight", f"{b}.ffn_gate", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.mlp.up_proj.weight", f"{b}.ffn_up", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.mlp.down_proj.weight", f"{b}.ffn_down", w_pf)
         else:
             pack_q4_0(db, w_dense, f"{p}.mlp.shared_experts.gate_proj.weight", f"{b}.sh_gate", w_pf)
             pack_q4_0(db, w_dense, f"{p}.mlp.shared_experts.up_proj.weight", f"{b}.sh_up", w_pf)
             pack_q4_0(db, w_dense, f"{p}.mlp.shared_experts.down_proj.weight", f"{b}.sh_down", w_pf)
             w_dense.add(f"{b}.router_w.weight", db.read_bf16_u16(f"{p}.mlp.gate.weight"), "BF16")
             w_dense.add(f"{b}.router_bias.weight", db.read_f32(f"{p}.mlp.gate.e_score_correction_bias"), "F32")
-            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.routed_expert_down_proj.weight", f"{b}.routed_down", w_pf)
-            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.routed_expert_up_proj.weight", f"{b}.routed_up", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.mlp.routed_expert_down_proj.weight", f"{b}.routed_down", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{p}.mlp.routed_expert_up_proj.weight", f"{b}.routed_up", w_pf)
         if l in ENGRAM_LAYERS:
             eg = f"{p}.engram_layer"
             lnorms = np.stack([db.read_bf16_u16(f"{eg}.lookup_per_head_norms.{h}.weight") for h in range(ENGRAM_HEADS_TOTAL)], axis=0)
             w_dense.add(f"{b}.eg_lookup_norms.weight", lnorms, "BF16")
-            pack_fp8_or_quant(db, w_dense, f"{eg}.value_proj.weight", f"{b}.eg_v_proj", w_pf)
+            pack_ht5_dense(db, ht_enc, w_dense, f"{eg}.value_proj.weight", f"{b}.eg_v_proj", w_pf)
             w_dense.add(f"{b}.eg_v_proj.bias", db.read_bf16_u16(f"{eg}.value_proj.bias"), "BF16")
             w_dense.add(f"{b}.eg_pre_gamma.weight", db.read_bf16_u16(f"{eg}.unified_pre_gamma"), "BF16")
             for c in range(HC_MULT):
-                pack_fp8_or_quant(db, w_dense, f"{eg}.key_projs.{c}.weight", f"{b}.eg_k_proj_{c}", w_pf)
+                pack_ht5_dense(db, ht_enc, w_dense, f"{eg}.key_projs.{c}.weight", f"{b}.eg_k_proj_{c}", w_pf)
             k_b = np.stack([db.read_bf16_u16(f"{eg}.key_projs.{c}.bias") for c in range(HC_MULT)], axis=0)
             n_k = np.stack([db.read_bf16_u16(f"{eg}.norm_key.{c}.weight") for c in range(HC_MULT)], axis=0)
             n_q = np.stack([db.read_bf16_u16(f"{eg}.norm_query.{c}.weight") for c in range(HC_MULT)], axis=0)

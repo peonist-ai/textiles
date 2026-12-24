@@ -2,7 +2,7 @@
   "schema_version": 1,
   "model": {
     "id": "Quat3rnion/hy41-flash",
-    "name": "Hy4.1-Flash (INT4-g128 + FP8-128 + BF16 + Engram)"
+    "name": "Hy4.1-Flash (INT4-g128 + Q4_0 + LDS12-HT5 + BF16 + Engram)"
   },
   "origins": {
     "checkpoint": {
