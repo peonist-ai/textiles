@@ -65,6 +65,10 @@
                   "format": "safetensors"
                 },
                 {
+                  "path": "parameter/dfly.safetensors",
+                  "format": "safetensors"
+                },
+                {
                   "path": "parameter/experts_01_10.safetensors",
                   "format": "safetensors"
                 },
@@ -115,11 +119,11 @@
         "rows": 4,
         "max_sessions": 4,
         "context_capacity": 65536,
-        "prefill_capacity": 512,
+        "prefill_capacity": 2048,
         "max_tokens": 4096,
         "prefix_cache_capacity": 2,
         "session_cache_capacity": 0,
-        "draft_depth": 0
+        "draft_depth": 1
       }
     }
   }

@@ -2,13 +2,17 @@
 // - Paged KV + compressed IndexPool key pools (64 positions/page, 12 DSA layers:
 //     0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41):
 //     Region 0: MLA latent KV (576 BF16 = 1,152 B/pos)
-//     Region 1: IndexPool keys (128 BF16 = 256 B/pos; 4-token groups retire in-place inside a 64-pos page)
+//     Region 1: IndexPool keys (128 BF16 = 256 B/pos; 4-token groups retire at slot+3 inside a 64-pos page)
 //     Total paged cache: 1,408 B/pos/layer (16,896 B/pos across 12 DSA layers).
-// - Per-row recurrent state (17,694,976 B/slot):
-//     30 SWA layers x 512 ring slots x 576 BF16 (1,152 B) = 17,694,720 B
-//     + Engram 3-token mapped history (256 B aligned at offset 17,694,720).
+// - Per-row recurrent state (18,289,152 B/slot, 256-B aligned):
+//     30 SWA layers x 528 ring slots x 576 BF16 (1,152 B) = 18,247,680 B (512 window + 16 spec-rollback headroom)
+//     + Engram 3-token mapped history (256 B at offset 18,247,680)
+//     + DFly2 paired target DSA top-2048 index snapshot (5 x 2048 x 4 B + 256 B counts = 41,216 B at offset 18,247,936).
 // - Residual staging buffer (%allocation 0): 49,152 B/token (4 x 3072 x f32);
-//     before @llm_advance, holds 4 Engram layers x 16 heads x 192 B = 12,288 B/token.
+//     before @llm_advance/@llm_verify, holds 4 Engram layers x 16 heads x 192 B = 12,288 B/token;
+//     after @llm_advance/@llm_verify, holds post-output_norm hidden states (12,288 B/token) for DFly2 carry.
+// - DFly2 drafter carry (%allocation 6, when drafting != 0): 12,288 B per (rows + pins) owner slot
+//     (target post-output_norm hidden state at pos - 1); DFly2 reuses target paged KV directly (0 extra KV cache).
 
 func.def @allocation(%records: buffer, %slot: index, %bytes: i64, %clear: i64) {
   %origin = index.constant 0 : offset
@@ -43,6 +47,11 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
   %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
   %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c10 = index.constant 10 : index
   %c0_i32 = scalar.constant 0 : i32
   %c0_i64 = scalar.constant 0 : i64
   %c1_i64 = scalar.constant 1 : i64
@@ -52,6 +61,7 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
   %c255_i64 = scalar.constant 255 : i64
   %c256_i64 = scalar.constant 256 : i64
 
+  %on = scalar.cmpi ne, %drafting, %c0_i64 : i64
   %bounded_rows = scalar.assume %rows [range(%rows, 1, 4)] : i64
   %row_count = index.cast %bounded_rows : i64 to index
 
@@ -61,8 +71,8 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
   %padded_tokens = scalar.muli %tok_blk, %c256_i64 : i64
   %progress_off = scalar.addi %c256_i64, %padded_tokens : i64
   %recurrent_off = scalar.addi %progress_off, %c256_i64 : i64
-  // 30 SWA layers x 512 x 1152 = 17,694,720 B + 256 B Engram history
-  %recurrent_bytes = scalar.constant 17694976 : i64
+  // 30 SWA x 528 x 1152 (18,247,680) + 256 Engram history + 41,216 DSA top-2048 snapshot = 18,289,152 B
+  %recurrent_bytes = scalar.constant 18289152 : i64
   %row_stride = scalar.addi %recurrent_off, %recurrent_bytes : i64
 
   %pinned = scalar.cmpi ne, %pins, %c0_i64 : i64
@@ -97,7 +107,7 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
     func.call @allocation(%allocations, %i, %c0_i64, %c0_i64) : (buffer, index, i64, i64)
   }
 
-  // Residual staging: 4 * 3072 * 4 = 49,152 B/token (>= 12,288 B/token for 4 Engram layers)
+  // Residual staging: 4 * 3072 * 4 = 49,152 B/token (>= 12,288 B/token for 4 Engram layers & h_out)
   %res_row = scalar.constant 49152 : i64
   %residual_bytes = scalar.muli %maximum, %res_row : i64
   %span_floor = scalar.muli %span_capacity, %c4_i64 : i64
@@ -112,6 +122,31 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
   func.call @allocation(%allocations, %c3, %table_bytes, %c0_i64) : (buffer, index, i64, i64)
   func.call @allocation(%allocations, %c4, %token_bytes, %c0_i64) : (buffer, index, i64, i64)
   func.call @allocation(%allocations, %c5, %span_floor, %c0_i64) : (buffer, index, i64, i64)
+
+  // DFly2 drafter allocations: carry (12,288 B per owner slot), committed plan, verification results.
+  // DFly2 reuses the target's paged KV cache directly (allocations 9 & 10 stay 0).
+  %carry_stride = scalar.constant 12288 : i64
+  %owners = scalar.addi %rows, %pins : i64
+  %carry_bytes = scalar.muli %owners, %carry_stride : i64
+  %committed_stride = scalar.constant 40 : i64
+  %committed_records = scalar.muli %span_capacity, %committed_stride : i64
+  %committed_bytes = scalar.addi %committed_records, %hdr_bytes : i64
+  %result_stride = scalar.constant 84 : i64
+  %results_bytes = scalar.muli %span_capacity, %result_stride : i64
+  %first_bank_stride = scalar.constant 40 : i64
+  %feedback_split = scalar.muli %span_capacity, %first_bank_stride : i64
+
+  %carry_on = scf.select %on, %carry_bytes, %c0_i64 : i64
+  %committed_on = scf.select %on, %committed_bytes, %c0_i64 : i64
+  %results_on = scf.select %on, %results_bytes, %c0_i64 : i64
+  %carry_stride_on = scf.select %on, %carry_stride, %c0_i64 : i64
+  %split_on = scf.select %on, %feedback_split, %c4_i64 : i64
+
+  func.call @allocation(%allocations, %c6, %carry_on, %carry_on) : (buffer, index, i64, i64)
+  func.call @allocation(%allocations, %c7, %committed_on, %c0_i64) : (buffer, index, i64, i64)
+  func.call @allocation(%allocations, %c8, %results_on, %c0_i64) : (buffer, index, i64, i64)
+  func.call @allocation(%allocations, %c9, %c0_i64, %c0_i64) : (buffer, index, i64, i64)
+  func.call @allocation(%allocations, %c10, %c0_i64, %c0_i64) : (buffer, index, i64, i64)
 
   %view_stride = index.constant 64 : offset
   %view_bytes = index.scale %row_count, %view_stride : index, offset -> offset
@@ -145,14 +180,14 @@ func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, 
     view.store %mbase, %orig_recs[%row, 4] : i64, view<[%row_count]x5xi64>
   }
 
-  // Geometry header (64 B) + 2 cache regions (80 B) = 144 B
+  // Geometry header (64 B) + 2 target cache regions (80 B) = 144 B
   %geom_bytes = index.constant 144 : offset
   %geometry = buffer.alloca<private> align(8) %geom_bytes : buffer
   %gview = buffer.view %geometry[%origin] : buffer -> view<8xi64>
   view.store %c64_i64, %gview[0] : i64, view<8xi64>
   view.store %map_origin, %gview[1] : i64, view<8xi64>
-  view.store %c0_i64, %gview[2] : i64, view<8xi64>
-  view.store %c4_i64, %gview[3] : i64, view<8xi64>
+  view.store %carry_stride_on, %gview[2] : i64, view<8xi64>
+  view.store %split_on, %gview[3] : i64, view<8xi64>
   view.store %recurrent_origin, %gview[4] : i64, view<8xi64>
   view.store %row_stride, %gview[5] : i64, view<8xi64>
   view.store %recurrent_bytes, %gview[6] : i64, view<8xi64>

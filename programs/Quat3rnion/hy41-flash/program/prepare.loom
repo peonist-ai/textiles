@@ -1,4 +1,4 @@
-// Hy4.1-Flash stage preparation.
+// Hy4.1-Flash stage preparation (with built-in DFly2 block-parallel speculative drafting).
 
 config.def @llm.card = false : i1
 
@@ -12,21 +12,27 @@ func.decl import("prepare", "host_storage") @request_storage(%bytes: i64, %align
 
 // "model"
 global.rodata.def @model_scope = bytes("6d6f64656c")
-// "llm_advance", "llm_engram_requests"
+// "llm_advance", "llm_engram_requests", "llm_verify", "llm_mtp_warm", "llm_mtp_propose"
 global.rodata.def @advance_root = bytes("6c6c6d5f616476616e6365")
 global.rodata.def @engram_root = bytes("6c6c6d5f656e6772616d5f7265717565737473")
-// "llm.context", "llm.spans", "llm.tokens", "llm.pool"
+global.rodata.def @verify_root = bytes("6c6c6d5f766572696679")
+global.rodata.def @warm_root = bytes("6c6c6d5f6d74705f7761726d")
+global.rodata.def @propose_root = bytes("6c6c6d5f6d74705f70726f706f7365")
+// "llm.context", "llm.spans", "llm.tokens", "llm.pool", "llm.width", "llm.epoch_spans", "llm.epoch_tokens"
 global.rodata.def @context_key = bytes("6c6c6d2e636f6e74657874")
 global.rodata.def @spans_key = bytes("6c6c6d2e7370616e73")
 global.rodata.def @tokens_key = bytes("6c6c6d2e746f6b656e73")
 global.rodata.def @pool_key = bytes("6c6c6d2e706f6f6c")
+global.rodata.def @width_key = bytes("6c6c6d2e7769647468")
+global.rodata.def @epoch_spans_key = bytes("6c6c6d2e65706f63685f7370616e73")
+global.rodata.def @epoch_tokens_key = bytes("6c6c6d2e65706f63685f746f6b656e73")
 // "weights.loom"
 global.rodata.def @policy = bytes("776569676874732e6c6f6f6d")
 // "<｜hy_end:opensource｜>"
 global.rodata.def @terminal = bytes("3cefbd9c68795f656e643a6f70656e736f75726365efbd9c3e")
 global.rodata.def @empty = bytes("")
-// "hy41-flash requires rows in [1,4], prefill <= 2048, context 128..1048576, draft_depth == 0"
-global.rodata.def @unsupported = bytes("687934312d666c61736820726571756972657320726f777320696e205b312c345d2c2070726566696c6c203c3d20323034382c20636f6e74657874203132382e2e313034383537362c2064726166745f6465707468203d3d2030")
+// "hy41-flash requires rows in [1,4], prefill <= 2048, context 128..1048576, draft_depth in [0,7]"
+global.rodata.def @unsupported = bytes("687934312d666c61736820726571756972657320726f777320696e205b312c345d2c2070726566696c6c203c3d20323034382c20636f6e74657874203132382e2e313034383537362c2064726166745f646570746820696e205b302c375d")
 
 func.decl @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64, %drafting: i64) -> (buffer, buffer, buffer, buffer, buffer)
 
@@ -34,6 +40,9 @@ func.decl @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, %pool:
 //   [0, 88)       header + two transfer records
 //   [88, 128)     layout recipe (maximum, span_capacity, context, pool, pins)
 //   [128, 640)    advance stage IDs (128 x i32)
+//   [640, 1152)   verify stage IDs (128 x i32)
+//   [1152, 1664)  warm stage IDs (128 x i32)
+//   [1664, 1680)  draft header: [first_propose_stage, levels, draft_kind (0/1), draft_depth]
 //   [2048, 2176)  per-row 32-byte sampling records (4 x 32 B)
 //   [2176, 2688)  Engram request stage IDs (128 x i32)
 //   [2688, 2696)  [checkpoint_source, host_request_storage_ordinal]
@@ -43,6 +52,8 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %c7_i32 = scalar.constant 7 : i32
   %c0_i64 = scalar.constant 0 : i64
   %c1_i64 = scalar.constant 1 : i64
   %c4_i64 = scalar.constant 4 : i64
@@ -60,7 +71,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %ok_s0 = scalar.cmpi uge, %shape_count, %c1_i64 : i64
   %ok_s1 = scalar.cmpi ule, %shape_count, %c128_i64 : i64
   %ok_s = scalar.andi %ok_s0, %ok_s1 : i1
-  %ok_d = scalar.cmpi eq, %draft_depth, %c0_i32 : i32
+  %ok_d = scalar.cmpi ule, %draft_depth, %c7_i32 : i32
   %ok_pool = scalar.cmpi uge, %pool, %c128_i64 : i64
   %ok0 = scalar.andi %ok_r, %ok_p : i1
   %ok1 = scalar.andi %ok_c, %ok_s : i1
@@ -90,7 +101,11 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   buffer.fill %c0_i32, %state[%origin], %state_bytes : i32
 
   %adv_off = index.constant 128 : offset
+  %ver_off = index.constant 640 : offset
+  %wrm_off = index.constant 1152 : offset
   %adv_view = buffer.view %state[%adv_off] : buffer -> view<[%count]xi32>
+  %ver_view = buffer.view %state[%ver_off] : buffer -> view<[%count]xi32>
+  %wrm_view = buffer.view %state[%wrm_off] : buffer -> view<[%count]xi32>
   %req_at = index.constant 2176 : offset
   %req_lengths = index.constant 2696 : offset
   %req_ids = buffer.view %state[%req_at] : buffer -> view<[%count]xi32>
@@ -102,6 +117,9 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %sp_key = global.load @spans_key : buffer
   %tok_key = global.load @tokens_key : buffer
   %pool_key = global.load @pool_key : buffer
+  %width_key = global.load @width_key : buffer
+  %ep_sp_key = global.load @epoch_spans_key : buffer
+  %ep_tok_key = global.load @epoch_tokens_key : buffer
   %shape_view = buffer.view %shapes[%origin] : buffer -> view<[%count]x2xi64>
 
   // 16 heads/layer x 64 B HAL record = 1,024 B/token per Engram table
@@ -137,6 +155,64 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
     view.store %record_bytes, %req_sizes[%i] : i64, view<[%count]xi64>
   }
 
+  // DFly2 speculative drafting stages (propose cohorts 1/2/4, verify per shape, warm per shape)
+  %drafting = scalar.cmpi ne, %draft_depth, %c0_i32 : i32
+  scf.if %drafting {
+    %depth64 = scalar.extui %draft_depth : i32 to i64
+    %width = scalar.addi %depth64, %c1_i64 : i64
+    %propose_root = global.load @propose_root : buffer
+    %verify_root = global.load @verify_root : buffer
+    %warm_root = global.load @warm_root : buffer
+
+    // Proposal cohorts: cap = 1, 2, 4 spans (3 levels covering rows 1..4)
+    %levels = index.constant 3 : index
+    %first_propose = scf.for %level = [%c0 to %levels step %c1](%first = %c0_i32 : i32) -> (i32) {
+      %shift = index.cast %level : index to i64
+      %cap = scalar.shli %c1_i64, %shift : i64
+      %pstage = func.call @stage(%propose_root, %shift) : (buffer, i64) -> (i32)
+      func.call @config_i64(%pstage, %ctx_key, %context) : (i32, buffer, i64)
+      func.call @config_i64(%pstage, %pool_key, %pool) : (i32, buffer, i64)
+      func.call @config_i64(%pstage, %sp_key, %cap) : (i32, buffer, i64)
+      func.call @config_i64(%pstage, %width_key, %width) : (i32, buffer, i64)
+      func.call @config_i64(%pstage, %ep_sp_key, %span_capacity) : (i32, buffer, i64)
+      func.call @config_i64(%pstage, %ep_tok_key, %maximum) : (i32, buffer, i64)
+      func.call @parameter(%pstage, %c0_i32, %c0_i32, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+      func.call @parameter(%pstage, %c1_i32, %c0_i32, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+      %is0 = index.cmp eq, %level, %c0 : index
+      %nf = scf.select %is0, %pstage, %first : i32
+      scf.yield %nf : i32
+    }
+
+    scf.for %i = [%c0 to %count step %c1] {
+      %toks = view.load %shape_view[%i, 0] : view<[%count]x2xi64> -> i64
+      %sps = view.load %shape_view[%i, 1] : view<[%count]x2xi64> -> i64
+      %tag = index.cast %i : index to i64
+      %vstage = func.call @stage(%verify_root, %tag) : (buffer, i64) -> (i32)
+      func.call @config_i64(%vstage, %ctx_key, %context) : (i32, buffer, i64)
+      func.call @config_i64(%vstage, %pool_key, %pool) : (i32, buffer, i64)
+      func.call @config_i64(%vstage, %tok_key, %toks) : (i32, buffer, i64)
+      func.call @config_i64(%vstage, %sp_key, %sps) : (i32, buffer, i64)
+      func.call @config_i64(%vstage, %width_key, %width) : (i32, buffer, i64)
+      func.call @parameter(%vstage, %c0_i32, %c0_i32, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+      func.call @parameter(%vstage, %c1_i32, %c0_i32, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+      view.store %vstage, %ver_view[%i] : i32, view<[%count]xi32>
+
+      %wstage = func.call @stage(%warm_root, %tag) : (buffer, i64) -> (i32)
+      func.call @config_i64(%wstage, %tok_key, %toks) : (i32, buffer, i64)
+      func.call @config_i64(%wstage, %sp_key, %sps) : (i32, buffer, i64)
+      view.store %wstage, %wrm_view[%i] : i32, view<[%count]xi32>
+    }
+
+    %draft_at = index.constant 1664 : offset
+    %draft_v = buffer.view %state[%draft_at] : buffer -> view<4xi32>
+    %levels32 = scalar.constant 3 : i32
+    %kind32 = scalar.constant 1 : i32
+    view.store %first_propose, %draft_v[0] : i32, view<4xi32>
+    view.store %levels32, %draft_v[1] : i32, view<4xi32>
+    view.store %kind32, %draft_v[2] : i32, view<4xi32>
+    view.store %draft_depth, %draft_v[3] : i32, view<4xi32>
+  }
+
   // 4 Engram tables, each with a 64-byte count header + (maximum * 1024) bytes of records.
   %align = scalar.constant 64 : i64
   %records = scalar.muli %maximum, %per_token : i64
@@ -158,13 +234,14 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   view.store %pins, %layout[4] : i64, view<5xi64>
 
   %stage_count32 = index.cast %count : index to i32
-  %allocs, %views, %origins, %draft, %geom = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins, %c0_i64) : (i64, i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
+  %drafting64 = scalar.extui %drafting : i1 to i64
+  %allocs, %views, %origins, %draft, %geom = func.call @llm_storage(%maximum, %span_capacity, %context, %pool, %rows, %pins, %drafting64) : (i64, i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
   %term = global.load @terminal : buffer
   func.return %effective, %stage_count32, %state, %term, %allocs, %views, %origins, %draft, %geom : i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 }
 
 func.def public @resize_state(%state: buffer, %rows: i64) -> (buffer, buffer, buffer, buffer, buffer, buffer) {
-  %c0_i64 = scalar.constant 0 : i64
+  %c0_i32 = scalar.constant 0 : i32
   %one = scalar.constant 1 : i64
   %four = scalar.constant 4 : i64
   %lo = scalar.cmpi uge, %rows, %one : i64
@@ -180,6 +257,11 @@ func.def public @resize_state(%state: buffer, %rows: i64) -> (buffer, buffer, bu
   %context = view.load %layout[2] : view<5xi64> -> i64
   %pool = view.load %layout[3] : view<5xi64> -> i64
   %pins = view.load %layout[4] : view<5xi64> -> i64
-  %allocs, %views, %origins, %draft, %geom = func.call @llm_storage(%tokens, %spans, %context, %pool, %rows, %pins, %c0_i64) : (i64, i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
+  %kind_at = index.constant 1672 : offset
+  %kind_v = buffer.view %state[%kind_at] : buffer -> view<1xi32>
+  %kind_w = view.load %kind_v[0] : view<1xi32> -> i32
+  %draft_on = scalar.cmpi ne, %kind_w, %c0_i32 : i32
+  %draft64 = scalar.extui %draft_on : i1 to i64
+  %allocs, %views, %origins, %draft, %geom = func.call @llm_storage(%tokens, %spans, %context, %pool, %rows, %pins, %draft64) : (i64, i64, i64, i64, i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
   func.return %state, %allocs, %views, %origins, %draft, %geom : buffer, buffer, buffer, buffer, buffer, buffer
 }

@@ -5,7 +5,7 @@
 // - Row width: 96 BF16 = 192 bytes/row
 // - Signed 64-bit modulo corrected to [0, prime) matching Triton int64 semantics.
 // - Each span owns [3 prior mapped IDs, mapped tokens] at 4 * packed_start in scratch.
-// - Recurrent Engram history sits at byte offset 17,694,720 inside each slot's recurrent region.
+// - Recurrent Engram history sits at byte offset 18,247,680 inside each slot's recurrent region.
 
 kernel.def export("hy41_engram_map") @hy41_engram_map(%spans: index) {
   %c1 = index.constant 1 : index
@@ -16,7 +16,7 @@ kernel.def export("hy41_engram_map") @hy41_engram_map(%spans: index) {
   %S = index.assume %s_arg [range(%s_arg, 1, 2048)] : index
   %o0 = index.constant 0 : offset
   %header = index.constant 16 : offset
-  %history = index.constant 17694720 : offset
+  %history = index.constant 18247680 : offset
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
@@ -111,7 +111,7 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
   %S = index.assume %s_arg [range(%s_arg, 1, 2048)] : index
   %o0 = index.constant 0 : offset
   %header = index.constant 16 : offset
-  %history = index.constant 17694720 : offset
+  %history = index.constant 18247680 : offset
   %record = index.constant 64 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -222,14 +222,20 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
         view.store %z64, %records[%n, 6] : i64, view<[%capacity]x8xi64>
         view.store %z64, %records[%n, 7] : i64, view<[%capacity]x8xi64>
       }
-      // Commit last 3 mapped IDs once (layer==0, last token of span), newest first.
+      // Commit last 3 mapped IDs once (layer==0, last token of non-speculative span), newest first.
+      // Speculative spans (flags bit 2 = 4) commit their accepted prefix inside @llm_verify instead.
       %c1_i32 = scalar.constant 1 : i32
+      %c4_i32 = scalar.constant 4 : i32
+      %sp_flags = view.load %plan[%s, 6] : view<[%S]x9xi32> -> i32
+      %spec_bit = scalar.andi %sp_flags, %c4_i32 : i32
+      %not_spec = scalar.cmpi eq, %spec_bit, %z32 : i32
       %end = scalar.addi %local, %c1_i32 : i32
       %final = scalar.cmpi eq, %end, %len : i32
       %l0 = index.cmp eq, %layer, %c0 : index
       %low = index.cmp ult, %lane, %c3 : index
       %owner = scalar.andi %l0, %low : i1
-      %commit = scalar.andi %owner, %final : i1
+      %commit0 = scalar.andi %owner, %final : i1
+      %commit = scalar.andi %commit0, %not_spec : i1
       scf.if %commit {
         %row32 = view.load %plan[%s, 3] : view<[%S]x9xi32> -> i32
         %row = scalar.assume %row32 [range(%row32, 0, 3)] : i32
@@ -254,7 +260,14 @@ kernel.def export("hy41_engram_records") @hy41_engram_records(%tokens: index) {
     %head = buffer.view %requests[%at] : buffer -> view<8xi64>
     %j = index.assume %lane [range(%lane, 0, 7)] : index
     %first = index.cmp eq, %j, %c0 : index
-    %entries = index.cast %capacity : index to i64
+    %tot_live32 = view.load %hdr[3] : view<4xi32> -> i32
+    %tot_live64 = scalar.extui %tot_live32 : i32 to i64
+    %c16_64 = scalar.constant 16 : i64
+    %live_entries = scalar.muli %tot_live64, %c16_64 : i64
+    %cap64 = index.cast %capacity : index to i64
+    %has_live = scalar.cmpi ugt, %live_entries, %z64 : i64
+    %clamped = scalar.minui %live_entries, %cap64 : i64
+    %entries = scf.select %has_live, %clamped, %cap64 : i64
     %word = scf.select %first, %entries, %z64 : i64
     view.store %word, %head[%j] : i64, view<8xi64>
   }

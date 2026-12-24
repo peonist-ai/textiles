@@ -17,8 +17,10 @@ func.decl import("runner", "join") @join_reads(%ready: ptr<@HalFence>)
 func.decl import("storage", "buffer") @request_buffer(%ordinal: i32) -> (ref<@HalBuffer>)
 func.decl import("parameters", "file") @table_file(%source: i32, %key: buffer) -> (ref<@HalFile>, i64, i64)
 func.decl import("experimental.hal.file", "read_indirect") @read_rows(%files: view<1xptr<@HalFile>> {access = read}, %source_windows: view<2xi64> {access = read}, %buffers: view<1xptr<@HalBuffer>> {access = read}, %target_windows: view<2xi64> {access = read}, %wait: ptr<@HalFence>, %records: ptr<@HalBuffer>, %start: i64, %length: i64, %count: ptr<@HalBuffer>, %count_at: i64) -> (ref<@HalFence>)
+func.decl import("runner") @execute_4(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>) -> (i64)
 func.decl import("runner") @execute_5(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>) -> (i64)
 func.decl import("runner") @execute_6(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @execute_7(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>) -> (i64)
 func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offset: i64, %length: i64) -> (i64)
 
 global.rodata.def @name = bytes("687934312d666c617368")
@@ -1212,6 +1214,15 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
     }
     %len = view.load %plv[%sb, 0] : view<[%n_sp]x9xi32> -> i32
     %row32 = view.load %plv[%sb, 3] : view<[%n_sp]x9xi32> -> i32
+    %pflags = view.load %plv[%sb, 6] : view<[%n_sp]x9xi32> -> i32
+    %credit = view.load %plv[%sb, 7] : view<[%n_sp]x9xi32> -> i32
+    %is_spec = scalar.cmpi ne, %credit, %c0_i32 : i32
+    %c4_i32 = scalar.constant 4 : i32
+    %c8_i32 = scalar.constant 8 : i32
+    %cred_sh = scalar.shli %credit, %c8_i32 : i32
+    %spec_bits = scalar.ori %cred_sh, %c4_i32 : i32
+    %marked = scalar.ori %pflags, %spec_bits : i32
+    %dflags = scf.select %is_spec, %marked, %pflags : i32
     %rb = scalar.assume %row32 [range(%row32, 0, 3)] : i32
     %ri = index.cast %rb : i32 to index
     %srel = index.scale %ri, %samp_stride : index, offset -> offset
@@ -1221,10 +1232,12 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
     %topp = view.load %srec[1] : view<8xi32> -> i32
     %topk = view.load %srec[2] : view<8xi32> -> i32
     %seed = view.load %srec[3] : view<8xi32> -> i32
-    // Device copy carries sampling parameters in span fields 2, 5, 7, 8 and packed cursor in 4.
+    // Device copy carries sampling parameters in span fields 2, 5, 7, 8, packed cursor in 4,
+    // and speculative flag bit 2 (4) + output credit in bits 8..15 of field 6.
     view.store %temp, %dev[%sb, 2] : i32, view<[%n_sp]x9xi32>
     view.store %cursor, %dev[%sb, 4] : i32, view<[%n_sp]x9xi32>
     view.store %topp, %dev[%sb, 5] : i32, view<[%n_sp]x9xi32>
+    view.store %dflags, %dev[%sb, 6] : i32, view<[%n_sp]x9xi32>
     view.store %topk, %dev[%sb, 7] : i32, view<[%n_sp]x9xi32>
     view.store %seed, %dev[%sb, 8] : i32, view<[%n_sp]x9xi32>
     %next_cur = scalar.addi %cursor, %len : i32
@@ -1308,28 +1321,64 @@ func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_pla
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c5 = index.constant 5 : index
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
+  %prog_bytes = buffer.length %progress
+  buffer.fill %c0_i32, %progress[%o0], %prog_bytes : i32
   %cnt_b = scalar.assume %count [range(%count, 0, 2048)] : i32
   %n = index.cast %cnt_b : i32 to index
   %plv = buffer.view %plan[%o0] : buffer -> view<[%n]x9xi32>
   %prog = buffer.view %progress[%o0] : buffer -> view<[%n]x21xi32>
-  %ord = buffer.view %ordinary[%o0] : buffer -> view<[%n]xi32>
-  scf.for %i = [%c0 to %n step %c1] {
-    %ib = index.assume %i [lt(%i, %n)] : index
-    %len = view.load %plv[%ib, 0] : view<[%n]x9xi32> -> i32
-    %source = view.load %plv[%ib, 2] : view<[%n]x9xi32> -> i32
-    %advance = scalar.addi %len, %len : i32
-    %next = scalar.addi %source, %advance : i32
-    %flags = view.load %plv[%ib, 6] : view<[%n]x9xi32> -> i32
-    %emit = scalar.andi %flags, %c1_i32 : i32
-    %tok = view.load %ord[%ib] : view<[%n]xi32> -> i32
-    view.store %len, %prog[%ib, 0] : i32, view<[%n]x21xi32>
-    view.store %len, %prog[%ib, 1] : i32, view<[%n]x21xi32>
-    view.store %emit, %prog[%ib, 2] : i32, view<[%n]x21xi32>
-    view.store %c0_i32, %prog[%ib, 3] : i32, view<[%n]x21xi32>
-    view.store %next, %prog[%ib, 4] : i32, view<[%n]x21xi32>
-    view.store %tok, %prog[%ib, 5] : i32, view<[%n]x21xi32>
+  %is_ver = scalar.cmpi ne, %verified, %c0_i32 : i32
+  scf.if %is_ver {
+    %recs = buffer.view %first_results[%o0] : buffer -> view<[%n]x10xi32>
+    scf.for %i = [%c0 to %n step %c1] {
+      %ib = index.assume %i [lt(%i, %n)] : index
+      %consumed = view.load %recs[%ib, 0] : view<[%n]x10xi32> -> i32
+      %outputs = view.load %recs[%ib, 1] : view<[%n]x10xi32> -> i32
+      %credit = view.load %plv[%ib, 7] : view<[%n]x9xi32> -> i32
+      %spec = scalar.cmpi ne, %credit, %c0_i32 : i32
+      %known = scf.select %spec, %c0_i32, %consumed : i32
+      %ver_f = scalar.extui %spec : i1 to i32
+      %source = view.load %plv[%ib, 2] : view<[%n]x9xi32> -> i32
+      %advance = scalar.addi %consumed, %consumed : i32
+      %next = scalar.addi %source, %advance : i32
+      view.store %consumed, %prog[%ib, 0] : i32, view<[%n]x21xi32>
+      view.store %known, %prog[%ib, 1] : i32, view<[%n]x21xi32>
+      view.store %outputs, %prog[%ib, 2] : i32, view<[%n]x21xi32>
+      view.store %ver_f, %prog[%ib, 3] : i32, view<[%n]x21xi32>
+      view.store %next, %prog[%ib, 4] : i32, view<[%n]x21xi32>
+      %out_b = scalar.assume %outputs [range(%outputs, 0, 8)] : i32
+      %out_ext = index.cast %out_b : i32 to index
+      scf.for %j = [%c0 to %out_ext step %c1] {
+        %src = index.add %j, %c2 : index
+        %dst = index.add %j, %c5 : index
+        %src_b = index.assume %src [range(%src, 2, 9)] : index
+        %dst_b = index.assume %dst [range(%dst, 5, 12)] : index
+        %tok = view.load %recs[%ib, %src_b] : view<[%n]x10xi32> -> i32
+        view.store %tok, %prog[%ib, %dst_b] : i32, view<[%n]x21xi32>
+      }
+    }
+  } else {
+    %ord = buffer.view %ordinary[%o0] : buffer -> view<[%n]xi32>
+    scf.for %i = [%c0 to %n step %c1] {
+      %ib = index.assume %i [lt(%i, %n)] : index
+      %len = view.load %plv[%ib, 0] : view<[%n]x9xi32> -> i32
+      %source = view.load %plv[%ib, 2] : view<[%n]x9xi32> -> i32
+      %advance = scalar.addi %len, %len : i32
+      %next = scalar.addi %source, %advance : i32
+      %flags = view.load %plv[%ib, 6] : view<[%n]x9xi32> -> i32
+      %emit = scalar.andi %flags, %c1_i32 : i32
+      %tok = view.load %ord[%ib] : view<[%n]xi32> -> i32
+      view.store %len, %prog[%ib, 0] : i32, view<[%n]x21xi32>
+      view.store %len, %prog[%ib, 1] : i32, view<[%n]x21xi32>
+      view.store %emit, %prog[%ib, 2] : i32, view<[%n]x21xi32>
+      view.store %c0_i32, %prog[%ib, 3] : i32, view<[%n]x21xi32>
+      view.store %next, %prog[%ib, 4] : i32, view<[%n]x21xi32>
+      view.store %tok, %prog[%ib, 5] : i32, view<[%n]x21xi32>
+    }
   }
   func.return
 }
@@ -1340,17 +1389,62 @@ func.def public @publish_epoch_pc(%control_state: buffer, %plan: buffer, %media_
   %c0_i32 = scalar.constant 0 : i32
   %pc_bytes = buffer.length %proposal_counts
   buffer.fill %c0_i32, %proposal_counts[%o0], %pc_bytes : i32
+  %ver_pc = scalar.cmpi ne, %verified, %c0_i32 : i32
+  scf.if %ver_pc {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c7_32 = scalar.constant 7 : i32
+    %c8_32 = scalar.constant 8 : i32
+    %cnt_b = scalar.assume %count [range(%count, 1, 2048)] : i32
+    %len_i = index.cast %cnt_b : i32 to index
+    %recs = buffer.view %first_results[%o0] : buffer -> view<[%len_i]x10xi32>
+    %pout = buffer.view %proposal_counts[%o0] : buffer -> view<[%len_i]xi32>
+    scf.for %i = [%c0 to %len_i step %c1] {
+      %ib = index.assume %i [lt(%i, %len_i)] : index
+      %outs = view.load %recs[%ib, 1] : view<[%len_i]x10xi32> -> i32
+      %slot9 = view.load %recs[%ib, 9] : view<[%len_i]x10xi32> -> i32
+      %is8 = scalar.cmpi eq, %outs, %c8_32 : i32
+      %nc = scf.select %is8, %c7_32, %slot9 : i32
+      view.store %nc, %pout[%ib] : i32, view<[%len_i]xi32>
+    }
+  }
   func.return
 }
 
 func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %epoch_count: i32, %continuation_shape: i32, %continuation_proposes: i32, %first_media_count: i32, %next_media_count: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %carry: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>, %next_results: ptr<@HalBuffer>) -> (i64) {
   %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
   %c0_i64 = scalar.constant 0 : i64
   %sh_b = scalar.assume %shape [range(%shape, 0, 127)] : i32
   %sh_i = index.cast %sh_b : i32 to index
   %adv_off = index.constant 128 : offset
+  %ver_off = index.constant 640 : offset
+  %wrm_off = index.constant 1152 : offset
+  %drf_off = index.constant 1664 : offset
   %adv_v = buffer.view %control_state[%adv_off] : buffer -> view<128xi32>
+  %ver_v = buffer.view %control_state[%ver_off] : buffer -> view<128xi32>
+  %wrm_v = buffer.view %control_state[%wrm_off] : buffer -> view<128xi32>
+  %drf_v = buffer.view %control_state[%drf_off] : buffer -> view<4xi32>
+  %propose_first = view.load %drf_v[0] : view<4xi32> -> i32
+  %levels = view.load %drf_v[1] : view<4xi32> -> i32
+  %kind = view.load %drf_v[2] : view<4xi32> -> i32
+  %drafting = scalar.cmpi ne, %kind, %c0 : i32
+  %do_propose = scalar.cmpi ne, %proposes, %c0 : i32
+  %do_verify = scalar.cmpi ne, %verifies, %c0 : i32
 
+  // 1. DFly2 block-parallel draft proposal BEFORE Engram hashing so drafted tokens get exact Engram rows!
+  scf.if %do_propose {
+    %bits = scalar.constant 32 : i32
+    %below = scalar.subi %span_count, %c1 : i32
+    %leading = scalar.ctlzi %below : i32
+    %level = scalar.subi %bits, %leading : i32
+    %last = scalar.subi %levels, %c1 : i32
+    %chosen = scalar.minui %level, %last : i32
+    %pstage = scalar.addi %propose_first, %chosen : i32
+    %_prop = func.call @execute_5(%pstage, %metadata, %tokens, %origins, %state, %carry) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  }
+
+  // 2. Async file-backed Engram lookup for all (anchor + drafted) tokens into %residual.
   %roots_at = index.constant 2688 : offset
   %roots = buffer.view %control_state[%roots_at] : buffer -> view<2xi32>
   %source = view.load %roots[0] : view<2xi32> -> i32
@@ -1379,12 +1473,38 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
   ref.release %produced : ref<@HalFence>
   ref.release %root : ref<@HalBuffer>
 
-  %ast = view.load %adv_v[%sh_i] : view<128xi32> -> i32
-  %done = func.call @execute_6(%ast, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-  %sc64 = scalar.extui %span_count : i32 to i64
-  %w4 = scalar.constant 4 : i64
-  %len = scalar.muli %sc64, %w4 : i64
-  %_fb = func.call @feedback(%c0, %outputs, %c0_i64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+  // 3. Target forward pass (@llm_verify or @llm_advance)
+  %target = scf.if %do_verify -> (i64) {
+    %vst = view.load %ver_v[%sh_i] : view<128xi32> -> i32
+    %done_v = func.call @execute_7(%vst, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %sc64 = scalar.extui %span_count : i32 to i64
+    %w40 = scalar.constant 40 : i64
+    %len = scalar.muli %sc64, %w40 : i64
+    %_fb = func.call @feedback(%c1, %results, %c0_i64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    scf.yield %done_v : i64
+  } else {
+    %ast = view.load %adv_v[%sh_i] : view<128xi32> -> i32
+    %done_a = func.call @execute_6(%ast, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %sc64 = scalar.extui %span_count : i32 to i64
+    %w4 = scalar.constant 4 : i64
+    %len = scalar.muli %sc64, %w4 : i64
+    %_fb = func.call @feedback(%c0, %outputs, %c0_i64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    scf.yield %done_a : i64
+  }
+
+  // 4. DFly2 carry save (~3 us copy of last accepted post-output_norm hidden state into %carry)
+  %done = scf.if %drafting -> (i64) {
+    %accepted = scf.if %do_verify -> (ptr<@HalBuffer>) {
+      scf.yield %committed : ptr<@HalBuffer>
+    } else {
+      scf.yield %metadata : ptr<@HalBuffer>
+    }
+    %wst = view.load %wrm_v[%sh_i] : view<128xi32> -> i32
+    %done_w = func.call @execute_4(%wst, %residual, %accepted, %carry, %origins) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    scf.yield %done_w : i64
+  } else {
+    scf.yield %target : i64
+  }
   func.return %done : i64
 }
 

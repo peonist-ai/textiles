@@ -177,6 +177,21 @@ def quantize_fp8_128x128(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return codes, scale_bf16
 
 
+def quantize_fp8_g128(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Symmetric per-row group-128 FP8_E4M3 quantization (used for attn_kv_b [H*448, 512])."""
+    orig = w_f32.shape
+    assert orig[-1] % 128 == 0
+    k = orig[-1]
+    g = w_f32.reshape(-1, k // 128, 128)
+    amax = np.max(np.abs(g), axis=-1)
+    scale_f32 = np.where(amax > 0.0, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
+    scale_bf16 = f32_to_bf16_u16(scale_f32)
+    scale_q = bf16_u16_to_f32(scale_bf16)
+    inv = np.where(scale_q > 0.0, np.float32(1.0) / scale_q, np.float32(0.0))
+    codes = f32_to_e4m3fn(g * inv[..., None]).reshape(orig)
+    return codes, scale_bf16.reshape(*orig[:-1], k // 128)
+
+
 def dequantize_fp8_128x128(codes_u8: np.ndarray, scales_bf16: np.ndarray) -> np.ndarray:
     m, k = codes_u8.shape
     w = e4m3fn_to_f32(codes_u8).reshape(m // 128, 128, k // 128, 128)
@@ -339,18 +354,79 @@ def pack_experts_layer(db: HFSourceDB, writer: SafetensorsWriter, layer: int) ->
         writer.add(f"{dst_stem}.scales", scales, "BF16")
 
 
-def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
+def pack_fp8_g128(db: HFSourceDB, writer: SafetensorsWriter, src_key: str, dst_stem: str) -> None:
+    w = db.read_f32(src_key)
+    codes, scales = quantize_fp8_g128(w)
+    writer.add(f"{dst_stem}.codes", codes, "U8")
+    writer.add(f"{dst_stem}.scales", scales, "BF16")
+
+
+def pack_dfly(db: HFSourceDB, dst_path: Path) -> None:
+    """Pack built-in DFly2 block-parallel speculative drafter (model.dfly_layers.*) into dfly.safetensors."""
+    if not db.has("model.dfly_layers.final_norm.weight"):
+        print("  (no model.dfly_layers.* found in source; skipping dfly.safetensors)")
+        return
+    print(f"[5/5] Writing {dst_path} ...")
+    w = SafetensorsWriter(dst_path)
+    # 5 DFly2 decoder layers
+    for i in range(5):
+        p = f"model.dfly_layers.{i}"
+        d = f"dfly.{i}"
+        w.add(f"{d}.attn_norm.weight", db.read_bf16_u16(f"{p}.input_layernorm.weight"), "BF16")
+        w.add(f"{d}.post_attn_norm.weight", db.read_bf16_u16(f"{p}.self_attn.post_proj_norm.weight"), "BF16")
+        w.add(f"{d}.ffn_norm.weight", db.read_bf16_u16(f"{p}.post_attention_layernorm.weight"), "BF16")
+        pack_fp8_or_quant(db, w, f"{p}.self_attn.q_a_proj.weight", f"{d}.attn_q_a")
+        w.add(f"{d}.attn_q_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_layernorm.weight"), "BF16")
+        w.add(f"{d}.attn_kv_a.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_proj_with_mqa.weight"), "BF16")
+        w.add(f"{d}.attn_kv_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_layernorm.weight"), "BF16")
+        pack_fp8_g128(db, w, f"{p}.self_attn.kv_b_proj.weight", f"{d}.attn_kv_b")
+        w.add(f"{d}.attn_sinks.weight", db.read_f32(f"{p}.self_attn.learnable_sink_param"), "F32")
+        pack_fp8_or_quant(db, w, f"{p}.self_attn.q_b_proj.weight", f"{d}.attn_q_b")
+        pack_fp8_or_quant(db, w, f"{p}.self_attn.linear_gate.weight", f"{d}.attn_gate")
+        pack_fp8_or_quant(db, w, f"{p}.self_attn.o_proj.weight", f"{d}.attn_o")
+        pack_fp8_or_quant(db, w, f"{p}.mlp.gate_proj.weight", f"{d}.ffn_gate")
+        pack_fp8_or_quant(db, w, f"{p}.mlp.up_proj.weight", f"{d}.ffn_up")
+        pack_fp8_or_quant(db, w, f"{p}.mlp.down_proj.weight", f"{d}.ffn_down")
+    # MTP fusion (fuse012)
+    mp = "model.dfly_layers.mtp_fusion"
+    w.add("dfly.mtp.enorm.weight", db.read_bf16_u16(f"{mp}.enorm.weight"), "BF16")
+    w.add("dfly.mtp.hnorm.weight", db.read_bf16_u16(f"{mp}.hnorm.weight"), "BF16")
+    pack_fp8_or_quant(db, w, f"{mp}.eh_proj.weight", "dfly.mtp.eh_proj")
+    w.add("dfly.mtp.gate.weight", db.read_bf16_u16(f"{mp}.gate"), "BF16")
+    w.add("dfly.mtp.gate1.weight", db.read_bf16_u16(f"{mp}.gate1"), "BF16")
+    w.add("dfly.mtp.gate2.weight", db.read_bf16_u16(f"{mp}.gate2"), "BF16")
+    # Final norm & own FP8 LM head
+    w.add("dfly.final_norm.weight", db.read_bf16_u16("model.dfly_layers.final_norm.weight"), "BF16")
+    pack_fp8_or_quant(db, w, "model.dfly_layers.lm_head.weight", "dfly.lm_head")
+    # INT4-g128 rank-128 logit_correction
+    lc = "model.dfly_layers.logit_correction"
+    w.add("dfly.lc.hidden_norm.weight", db.read_bf16_u16(f"{lc}.hidden_norm.weight"), "BF16")
+    w.add("dfly.lc.embed_norm.weight", db.read_bf16_u16(f"{lc}.embed_norm.weight"), "BF16")
+    w.add("dfly.lc.slot_scale.weight", db.read_f32(f"{lc}.slot_scale"), "F32")
+    for proj in ("gate_proj", "up_proj", "down_proj", "out_proj"):
+        pk, dt_p = db.read_raw(f"{lc}.{proj}.weight_packed")
+        sc, dt_s = db.read_raw(f"{lc}.{proj}.weight_scale")
+        assert dt_p == "I32" and dt_s == "BF16", f"{lc}.{proj}: {dt_p}/{dt_s}"
+        w.add(f"dfly.lc.{proj}.packed", pk, "I32")
+        w.add(f"dfly.lc.{proj}.scales", sc, "BF16")
+    # Confidence head (3200 -> 1)
+    w.add("dfly.conf.weight", db.read_f32("model.dfly_layers.confidence_head.proj.weight"), "F32")
+    w.add("dfly.conf.bias", db.read_f32("model.dfly_layers.confidence_head.proj.bias"), "F32")
+    w.close()
+
+
+def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False, skip_experts: bool = False) -> None:
     db = HFSourceDB(src_dir)
     tc = db.config["text_config"]
     param_dir = dst_dir / "parameter"
     param_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. io.safetensors
+    # 1. io.safetensors (lm_head quantized to FP8-128x128; token_embd stays BF16)
     io_path = param_dir / "io.safetensors"
-    print(f"[1/4] Writing {io_path} ...")
+    print(f"[1/5] Writing {io_path} ...")
     w_io = SafetensorsWriter(io_path)
     w_io.add("token_embd.weight", db.read_bf16_u16("model.embed_tokens.weight"), "BF16")
-    w_io.add("lm_head.weight", db.read_bf16_u16("lm_head.weight"), "BF16")
+    pack_fp8_or_quant(db, w_io, "lm_head.weight", "lm_head")
     w_io.add("output_norm.weight", db.read_bf16_u16("model.norm.weight"), "BF16")
     w_io.add("output_hc_fn.weight", db.read_f32("model.hc_head.hc_head_fn"), "F32")
     w_io.add("output_hc_base.weight", db.read_f32("model.hc_head.hc_head_base"), "F32")
@@ -384,9 +460,10 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
     w_io.add("engram.offsets", offsets, "I64")
     w_io.close()
 
-    # 2. dense.safetensors
+    # 2. dense.safetensors (all 128-aligned dense linears -> FP8-128x128; kv_b -> FP8-g128;
+    #    router, kv_a, idx_k, idx_head_w, norms, sinks, iHC remain exact BF16/F32)
     dense_path = param_dir / "dense.safetensors"
-    print(f"[2/4] Writing {dense_path} ...")
+    print(f"[2/5] Writing {dense_path} ...")
     w_dense = SafetensorsWriter(dense_path)
     for l in range(N_LAYERS):
         p = f"model.layers.{l}"
@@ -403,20 +480,15 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
         post_ffn_key = f"{p}.mlp.post_fc2_norm.weight" if l == 0 else f"{p}.mlp.combine_output_norm.weight"
         w_dense.add(f"{b}.post_ffn_norm.weight", db.read_bf16_u16(post_ffn_key), "BF16")
         # Attention
-        w_dense.add(f"{b}.attn_q_a.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_proj.weight"), "BF16")
+        pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_a_proj.weight", f"{b}.attn_q_a")
         w_dense.add(f"{b}.attn_q_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.q_a_layernorm.weight"), "BF16")
         w_dense.add(f"{b}.attn_kv_a.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_proj_with_mqa.weight"), "BF16")
         w_dense.add(f"{b}.attn_kv_a_norm.weight", db.read_bf16_u16(f"{p}.self_attn.kv_a_layernorm.weight"), "BF16")
-        w_dense.add(f"{b}.attn_kv_b.weight", db.read_bf16_u16(f"{p}.self_attn.kv_b_proj.weight"), "BF16")
+        pack_fp8_g128(db, w_dense, f"{p}.self_attn.kv_b_proj.weight", f"{b}.attn_kv_b")
         w_dense.add(f"{b}.attn_sinks.weight", db.read_f32(f"{p}.self_attn.learnable_sink_param"), "F32")
-        if l == 0:
-            w_dense.add(f"{b}.attn_q_b.weight", db.read_bf16_u16(f"{p}.self_attn.q_b_proj.weight"), "BF16")
-            w_dense.add(f"{b}.attn_gate.weight", db.read_bf16_u16(f"{p}.self_attn.linear_gate.weight"), "BF16")
-            w_dense.add(f"{b}.attn_o.weight", db.read_bf16_u16(f"{p}.self_attn.o_proj.weight"), "BF16")
-        else:
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b")
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate")
-            pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.o_proj.weight", f"{b}.attn_o")
+        pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.q_b_proj.weight", f"{b}.attn_q_b")
+        pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.linear_gate.weight", f"{b}.attn_gate")
+        pack_fp8_or_quant(db, w_dense, f"{p}.self_attn.o_proj.weight", f"{b}.attn_o")
         # DSA compressed indexer
         if l in DSA_LAYERS:
             ci = f"{p}.self_attn.compressed_indexer"
@@ -426,35 +498,35 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
             w_dense.add(f"{b}.idx_comp_g.weight", db.read_f32(f"{ci}.key_gate_projection.weight"), "F32")
             w_dense.add(f"{b}.idx_comp_ape.weight", db.read_f32(f"{ci}.intra_group_ape"), "F32")
             w_dense.add(f"{b}.idx_comp_norm.weight", db.read_f32(f"{ci}.key_norm.weight"), "F32")
-            w_dense.add(f"{b}.idx_q.weight", db.read_bf16_u16(f"{ci}.query_projection.weight"), "BF16")
+            pack_fp8_or_quant(db, w_dense, f"{ci}.query_projection.weight", f"{b}.idx_q")
             w_dense.add(f"{b}.idx_head_w.weight", db.read_bf16_u16(f"{ci}.head_weight_projection.weight"), "BF16")
         # MLP dense / shared / router / latent projections
         if l == 0:
-            w_dense.add(f"{b}.ffn_gate.weight", db.read_bf16_u16(f"{p}.mlp.gate_proj.weight"), "BF16")
-            w_dense.add(f"{b}.ffn_up.weight", db.read_bf16_u16(f"{p}.mlp.up_proj.weight"), "BF16")
-            w_dense.add(f"{b}.ffn_down.weight", db.read_bf16_u16(f"{p}.mlp.down_proj.weight"), "BF16")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.gate_proj.weight", f"{b}.ffn_gate")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.up_proj.weight", f"{b}.ffn_up")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.down_proj.weight", f"{b}.ffn_down")
         else:
-            w_dense.add(f"{b}.sh_gate.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.gate_proj.weight"), "BF16")
-            w_dense.add(f"{b}.sh_up.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.up_proj.weight"), "BF16")
-            w_dense.add(f"{b}.sh_down.weight", db.read_bf16_u16(f"{p}.mlp.shared_experts.down_proj.weight"), "BF16")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.shared_experts.gate_proj.weight", f"{b}.sh_gate")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.shared_experts.up_proj.weight", f"{b}.sh_up")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.shared_experts.down_proj.weight", f"{b}.sh_down")
             w_dense.add(f"{b}.router_w.weight", db.read_bf16_u16(f"{p}.mlp.gate.weight"), "BF16")
             w_dense.add(f"{b}.router_bias.weight", db.read_f32(f"{p}.mlp.gate.e_score_correction_bias"), "F32")
-            w_dense.add(f"{b}.routed_down.weight", db.read_bf16_u16(f"{p}.mlp.routed_expert_down_proj.weight"), "BF16")
-            w_dense.add(f"{b}.routed_up.weight", db.read_bf16_u16(f"{p}.mlp.routed_expert_up_proj.weight"), "BF16")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.routed_expert_down_proj.weight", f"{b}.routed_down")
+            pack_fp8_or_quant(db, w_dense, f"{p}.mlp.routed_expert_up_proj.weight", f"{b}.routed_up")
         # Engram projections / norms / scales
         if l in ENGRAM_LAYERS:
             eg = f"{p}.engram_layer"
             lnorms = np.stack([db.read_bf16_u16(f"{eg}.lookup_per_head_norms.{h}.weight") for h in range(ENGRAM_HEADS_TOTAL)], axis=0)
             w_dense.add(f"{b}.eg_lookup_norms.weight", lnorms, "BF16")
-            w_dense.add(f"{b}.eg_v_proj.weight", db.read_bf16_u16(f"{eg}.value_proj.weight"), "BF16")
+            pack_fp8_or_quant(db, w_dense, f"{eg}.value_proj.weight", f"{b}.eg_v_proj")
             w_dense.add(f"{b}.eg_v_proj.bias", db.read_bf16_u16(f"{eg}.value_proj.bias"), "BF16")
             w_dense.add(f"{b}.eg_pre_gamma.weight", db.read_bf16_u16(f"{eg}.unified_pre_gamma"), "BF16")
-            k_w = np.stack([db.read_bf16_u16(f"{eg}.key_projs.{c}.weight") for c in range(HC_MULT)], axis=0)
+            for c in range(HC_MULT):
+                pack_fp8_or_quant(db, w_dense, f"{eg}.key_projs.{c}.weight", f"{b}.eg_k_proj_{c}")
             k_b = np.stack([db.read_bf16_u16(f"{eg}.key_projs.{c}.bias") for c in range(HC_MULT)], axis=0)
             n_k = np.stack([db.read_bf16_u16(f"{eg}.norm_key.{c}.weight") for c in range(HC_MULT)], axis=0)
             n_q = np.stack([db.read_bf16_u16(f"{eg}.norm_query.{c}.weight") for c in range(HC_MULT)], axis=0)
             sc = np.stack([db.read_bf16_u16(f"{eg}.unified_per_hc_scales.{c}") for c in range(HC_MULT)], axis=0)
-            w_dense.add(f"{b}.eg_k_projs.weight", k_w, "BF16")
             w_dense.add(f"{b}.eg_k_projs.bias", k_b, "BF16")
             w_dense.add(f"{b}.eg_norm_k.weight", n_k, "BF16")
             w_dense.add(f"{b}.eg_norm_q.weight", n_q, "BF16")
@@ -462,35 +534,44 @@ def pack_all(src_dir: Path, dst_dir: Path, copy_engram: bool = False) -> None:
     w_dense.close()
 
     # 3. Routed expert INT4-g128 shards
-    print("[3/4] Writing INT4-g128 routed expert shards ...")
-    for shard_name, layer_range in EXPERT_SHARD_RANGES:
-        sp = param_dir / shard_name
-        print(f"  -> {sp} (layers {layer_range.start}..{layer_range.stop - 1})")
-        w_exp = SafetensorsWriter(sp)
-        for l in layer_range:
-            pack_experts_layer(db, w_exp, l)
-        w_exp.close()
+    if not skip_experts:
+        print("[3/5] Writing INT4-g128 routed expert shards ...")
+        for shard_name, layer_range in EXPERT_SHARD_RANGES:
+            sp = param_dir / shard_name
+            print(f"  -> {sp} (layers {layer_range.start}..{layer_range.stop - 1})")
+            w_exp = SafetensorsWriter(sp)
+            for l in layer_range:
+                pack_experts_layer(db, w_exp, l)
+            w_exp.close()
+    else:
+        print("[3/5] Skipping unchanged expert shards (--skip-experts)")
 
     # 4. File-backed Engram BF16 tables (single-tensor source shards)
-    print("[4/4] Linking file-backed Engram shards ...")
-    for l in ENGRAM_LAYERS:
-        key = f"model.layers.{l}.engram_layer.multi_head_embedding.embedding.weight"
-        src_shard = src_dir / db.weight_map[key]
-        dst_shard = param_dir / f"engram_{l}.safetensors"
-        if dst_shard.exists() or dst_shard.is_symlink():
-            dst_shard.unlink()
-        if copy_engram:
-            shutil.copy2(src_shard, dst_shard)
-        else:
-            try:
-                os.link(src_shard, dst_shard)
-            except OSError:
+    if not skip_experts:
+        print("[4/5] Linking file-backed Engram shards ...")
+        for l in ENGRAM_LAYERS:
+            key = f"model.layers.{l}.engram_layer.multi_head_embedding.embedding.weight"
+            src_shard = src_dir / db.weight_map[key]
+            dst_shard = param_dir / f"engram_{l}.safetensors"
+            if dst_shard.exists() or dst_shard.is_symlink():
+                dst_shard.unlink()
+            if copy_engram:
                 shutil.copy2(src_shard, dst_shard)
-        print(f"  -> {dst_shard.name} ({src_shard.name})")
+            else:
+                try:
+                    os.link(src_shard, dst_shard)
+                except OSError:
+                    shutil.copy2(src_shard, dst_shard)
+            print(f"  -> {dst_shard.name} ({src_shard.name})")
+    else:
+        print("[4/5] Skipping unchanged Engram shards (--skip-experts)")
+
+    # 5. Built-in DFly2 speculative drafter
+    pack_dfly(db, param_dir / "dfly.safetensors")
 
     # Copy tokenizer if present
     tok_src = src_dir / "tokenizer.json"
-    if tok_src.exists():
+    if tok_src.exists() and not (dst_dir / "tokenizer.json").exists():
         shutil.copy2(tok_src, dst_dir / "tokenizer.json")
     print("Done.")
 
@@ -500,8 +581,9 @@ def main() -> None:
     ap.add_argument("source", type=Path, help="Path to tencent/Hy4.1-flash-INT4 or tencent/Hy4.1-flash")
     ap.add_argument("output", type=Path, help="Destination Loom package directory")
     ap.add_argument("--copy-engram", action="store_true", help="Copy Engram shards instead of hardlinking")
+    ap.add_argument("--skip-experts", action="store_true", help="Skip rewriting unchanged expert and Engram shards")
     args = ap.parse_args()
-    pack_all(args.source, args.output, copy_engram=args.copy_engram)
+    pack_all(args.source, args.output, copy_engram=args.copy_engram, skip_experts=args.skip_experts)
 
 
 if __name__ == "__main__":
