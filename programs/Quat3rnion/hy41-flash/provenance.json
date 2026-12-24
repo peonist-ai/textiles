@@ -30,7 +30,13 @@
       "source": "https://github.com/peonist-ai/textiles",
       "revision": "ca9fc72b37834f589f7807bd3ac9e46923cb557c",
       "license": "Apache-2.0",
-      "changes": "Control IR JSON/string/marker helpers, Gumbel-max token selection, 8-wave K=32 double-buffered LDS n16 BF16 prefill GEMM, coalesced tile-major INT4 MoE WMMA, Q4_0 decode GEMV, and 6-gram/4-gram rolling-ring speculative drafting patterns adapted from programs/Quat3rnion/nemochonk."
+      "changes": "Control IR JSON/string/marker helpers, Gumbel-max token selection, 8-wave K=32 double-buffered LDS n16 BF16 prefill GEMM, coalesced tile-major INT4 MoE WMMA, Q4_0 decode GEMV, and rolling-ring 6-gram speculative drafting patterns adapted from programs/Quat3rnion/nemochonk."
+    },
+    {
+      "source": "https://github.com/peonist-ai/textiles",
+      "revision": "f2905dfa1e049f41cebf9c7f64c46177dd973cdf",
+      "license": "Apache-2.0",
+      "changes": "Adapted NemoChonk speculative drafting & verification optimizations: 6-gram-only n-gram proposer, exact calibrated softmax P_cum gating with pre-verify pruning, lane-aware draft caps (p1 K=4, p2/p4 K=2), and compacted dynamic-nlive verification (adapted from map_tokens_c8 / v8c_*) with hybrid 1/2/4-token GEMV + 5..16-token WMMA16 dispatch."
     }
   ],
   "weights": [
@@ -58,5 +64,5 @@
     }
   ],
   "loom_version": "0.3.0",
-  "tested_with": "halogen-flash-server 0.24.1 on AMD Strix Halo (gfx1151, 128 GiB): package-native startup (rows=4, context=65536, prefill_capacity=4096, draft_depth=7 hybrid 6-gram/4-gram + Q4_0 DFly2.1), reasoning_effort none/high split, OpenAI sampling (greedy/seeds/top_k/top_p), Hy4 XML tool calls + multi-turn tool response, 8-client concurrency, cancellation recovery, prefix-cached 1449-tok passkey (2.36s -> 0.28s, 1443 cached), live GPU decode-kernel quality gate vs stock bb8879e for LDS12-HT5 (512 PPL / 256 Top-1 / 32 top-16 KL: PPL=75.857, dPPL=-0.400%, Top-1=87.50%, Top-5=100.0%, KL med=0.0496 / mean=0.4491 / p95=2.2492, 98.13% mass; 28.19 dB weight SNR across all 1,353.2M replaced FP8 weights, -507.2 MB/tok), throughput (d=0 p1 22.90-23.13 tok/s, p4 49.73-50.05 agg tok/s; d=7 p1 32.60 tok/s code, 31.18 tok/s json, 38.44 tok/s repeat_edit, 55.65 tok/s long_copy, p4 40.45-43.70 agg tok/s; prefill 606.6-623.6 tok/s @ 2.4K, 872.0-890.8 tok/s @ 3.9K; 46.2 TF/s BF16 GEMM), and GPU kernel unit/benchmark tests via loom-test & loom-benchmark --device=amdgpu."
+  "tested_with": "halogen-flash-server 0.24.1 on AMD Strix Halo (gfx1151, 128 GiB): package-native startup (rows=4, context=65536, prefill_capacity=4096, draft_depth=7 hybrid 6-gram + Q4_0 DFly2.1 with P_cum>=0.80 / emit=0.65 / p0=0.45 gating, lane-aware p1 K=4 / p2-p4 K=2 caps, and compacted dynamic-nlive hybrid adapt4/WMMA16 verify), all 6 verify_hy41_halogen.py suites (reasoning_effort none/high split, OpenAI sampling greedy/seeds/top_k/top_p, Hy4 XML tool calls + multi-turn tool response, 8-client concurrency, cancellation recovery, prefix-cached 1449-tok passkey 3.31s -> 0.20s / 1443 cached), live GPU decode-kernel quality gate vs stock bb8879e for LDS12-HT5 (512 PPL / 256 Top-1 / 32 top-16 KL: PPL=75.857, dPPL=-0.400%, Top-1=87.50%, Top-5=100.0%, KL med=0.0496 / mean=0.4491 / p95=2.2492, 98.13% mass; 28.19 dB SNR across 1,353.2M replaced FP8 weights, -507.2 MB/tok), throughput & acceptance rates (d=0: p1 22.88-22.95 tok/s, p2 35.61 agg, p4 50.09 agg; d=7: prose 26.05 tok/s / 56.1% acc [1.14x], code 36.35 / 75.9% [1.59x], json 35.70 / 79.9% [1.56x], repeat_edit 53.65 / 95.5% [2.42x], long_copy 54.92 / 98.2% [2.48x], sampled T=0.7 24.61 / 52.2% [1.08x], p2 39.98 agg / 66.3% [1.12x], p4 56.68-60.40 agg / 63.7% [1.13x]; prefill 872.0-890.8 tok/s @ 3.9K; 46.2 TF/s BF16 GEMM), and GPU kernel unit/benchmark tests via loom-test & loom-benchmark --device=amdgpu."
 }
