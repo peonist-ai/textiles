@@ -67,6 +67,7 @@ __global__ void ht12_viterbi_kernel(
             __syncthreads();
             if ((t & 63) == 63) {
                 const float c0 = curr[0];
+                __syncthreads();
                 curr[h] -= c0;
                 __syncthreads();
             }

@@ -159,8 +159,10 @@ func.def inline @hy41_page_slot(%origins: buffer, %map: offset, %pos: index) -> 
 // Section 2: Prefix-Cache Fork & Span Descriptor Builder
 // ============================================================================
 
-// Copy 30-layer SWA ring state (17,694,720 bytes = 1,105,920 x 16B) on prefix fork.
-// Does NOT touch Engram history at offset 17,694,720 (already updated by engram.loom).
+// Copy per-row recurrent state (18,289,152 bytes = 1,143,072 x 16B: 30-layer SWA rings +
+// Engram history + DFly2 DSA top-2048 snapshot) on prefix fork.
+// Preserves the 256-B Engram history [18,247,680..18,247,936) on non-speculative spans
+// (already committed to writer by engram.loom).
 kernel.def export("hy41_fork") @hy41_fork(%spans: index) {
   %n = index.constant 256 : index
   %c1 = index.constant 1 : index
@@ -7671,9 +7673,16 @@ kernel.def export("hy41_dfly_attn") @hy41_dfly_attn(%TD: index) {
     %rb = scalar.assume %row32 [range(%row32, 0, 3)] : i32
     %row_i = index.cast %rb : i32 to index
     %table = buffer.view %origins[%o0] : buffer -> view<4x5xi64>
+    %r64 = view.load %table[%row_i, 0] : view<4x5xi64> -> i64
     %w64 = view.load %table[%row_i, 1] : view<4x5xi64> -> i64
+    %f64 = view.load %table[%row_i, 3] : view<4x5xi64> -> i64
     %m64 = view.load %table[%row_i, 4] : view<4x5xi64> -> i64
-    %wb = scalar.assume %w64 [range(%w64, 0, 9223372036854775807)] : i64
+    // If a speculative span runs immediately at a restored prefix frontier before @hy41_fork,
+    // read the restored DSA snapshot from reader; otherwise read the live snapshot from writer.
+    %p0_64 = scalar.extui %pos0_32 : i32 to i64
+    %at_front = scalar.cmpi eq, %p0_64, %f64 : i64
+    %snap64 = scf.select %at_front, %r64, %w64 : i64
+    %wb = scalar.assume %snap64 [range(%snap64, 0, 9223372036854775807)] : i64
     %mb = scalar.assume %m64 [range(%m64, 0, 9223372036854775807)] : i64
     %woff = index.cast %wb : i64 to offset
     %map = index.cast %mb : i64 to offset

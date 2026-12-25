@@ -12,6 +12,7 @@ func.decl import("json") @compact(%text: buffer) -> (buffer)
 func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
 func.decl import("json") @parse_i64(%source: buffer, %offset: i64, %length: i64) -> (i64)
 func.decl import("json") @parse_f64(%source: buffer, %offset: i64, %length: i64) -> (f64)
+func.decl import("tools") @parse_xml(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer)
 func.decl import("runner") @fence(%work: i64) -> (ref<@HalFence>)
 func.decl import("runner", "join") @join_reads(%ready: ptr<@HalFence>)
 func.decl import("storage", "buffer") @request_buffer(%ordinal: i32) -> (ref<@HalBuffer>)
@@ -82,6 +83,11 @@ global.rodata.def @j_quote = bytes("22")
 global.rodata.def @j_rec_open = bytes("7b2274797065223a2266756e6374696f6e222c2266756e6374696f6e223a7b226e616d65223a22")
 global.rodata.def @j_rec_mid = bytes("222c22617267756d656e7473223a22")
 global.rodata.def @j_rec_close = bytes("227d7d")
+global.rodata.def @xml_call_open = bytes("3c746f6f6c5f63616c6c3e0a3c66756e6374696f6e3d")
+global.rodata.def @xml_tag_end = bytes("3e0a")
+global.rodata.def @xml_param_open = bytes("3c706172616d657465723d")
+global.rodata.def @xml_param_close = bytes("0a3c2f706172616d657465723e0a")
+global.rodata.def @xml_call_close = bytes("3c2f66756e6374696f6e3e0a3c2f746f6f6c5f63616c6c3e")
 
 // ---- String & JSON helpers ----
 
@@ -954,9 +960,10 @@ func.def public @output_next(%response: buffer, %previous: i64, %state: i64, %ph
   func.return %kind, %beg, %end, %next : i64, i64, i64, i64
 }
 
-// Parse Hy4.1 XML tool calls:
-//   <tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource>...</tool_call:opensource>...</tool_calls:opensource>
-func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
+// Translate complete Hy4.1 XML tool calls into Qwen3 XML for host tools.parse_xml:
+//   <tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource>...</tool_call:opensource>
+// -> <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+func.def @hy41_calls_to_xml(%response: buffer) -> (buffer) {
   %c0 = scalar.constant 0 : i64
   %c1 = scalar.constant 1 : i64
   %tco = global.load @m_tool_call_open : buffer
@@ -978,22 +985,18 @@ func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i6
   %avc_l_o = buffer.length %avc
   %avc_l = index.cast %avc_l_o : offset to i64
 
+  %empty = global.load @empty : buffer
   %first = func.call @str_find(%response, %tco, %c0) : (buffer, buffer, i64) -> (i64)
   %has_any = scalar.cmpi sge, %first, %c0 : i64
   %out = scf.if %has_any -> (buffer) {
-    %lb = global.load @j_lbrack : buffer
-    %rb = global.load @j_rbrack : buffer
-    %lbr = global.load @j_lbrace : buffer
-    %rbr = global.load @j_rbrace : buffer
-    %cm = global.load @j_comma : buffer
-    %cl = global.load @j_colon : buffer
-    %qt = global.load @j_quote : buffer
-    %ro = global.load @j_rec_open : buffer
-    %rm = global.load @j_rec_mid : buffer
-    %rc = global.load @j_rec_close : buffer
-    %empty = global.load @empty : buffer
+    %x_open = global.load @xml_call_open : buffer
+    %x_tend = global.load @xml_tag_end : buffer
+    %x_po = global.load @xml_param_open : buffer
+    %x_pc = global.load @xml_param_close : buffer
+    %x_close = global.load @xml_call_close : buffer
+    %nl = global.load @nl : buffer
 
-    %acc_f, %pos_f, %cnt_f = scf.while(%acc = %lb : buffer, %pos = %first : i64, %cnt = %c0 : i64) -> (buffer, i64, i64) {
+    %xml_f, %pos_f, %cnt_f = scf.while(%acc = %empty : buffer, %pos = %first : i64, %cnt = %c0 : i64) -> (buffer, i64, i64) {
       %go = scalar.cmpi sge, %pos, %c0 : i64
       scf.condition %go, %acc, %pos, %cnt : i1, buffer, i64, i64
     } do(%acc: buffer, %pos: i64, %cnt: i64) {
@@ -1012,69 +1015,59 @@ func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i6
         %next_pos = func.call @str_find(%response, %tco, %after_blk) : (buffer, buffer, i64) -> (i64)
         %ra, %rcnt = scf.if %has_name -> (buffer, i64) {
           %name_raw = func.call @json_range(%response, %body_beg, %name_len) : (buffer, i64, i64) -> (buffer)
-          %name_esc = func.call @json_escape(%name_raw) : (buffer) -> (buffer)
-          // Build JSON arguments object from <arg_key>...<arg_value>... pairs
+          %call_hdr = func.call @join4(%x_open, %name_raw, %x_tend, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
           %ap_init = scf.select %has_ak, %first_ak, %body_end : i64
-          %obj_a, %_ap, %_ac = scf.while(%oa = %lbr : buffer, %ap = %ap_init : i64, %ac = %c0 : i64) -> (buffer, i64, i64) {
+          %params_a, %_ap = scf.while(%oa = %call_hdr : buffer, %ap = %ap_init : i64) -> (buffer, i64) {
             %g0 = scalar.cmpi sge, %ap, %c0 : i64
             %g1 = scalar.cmpi slt, %ap, %body_end : i64
             %go_a = scalar.andi %g0, %g1 : i1
-            scf.condition %go_a, %oa, %ap, %ac : i1, buffer, i64, i64
-          } do(%oa: buffer, %ap: i64, %ac: i64) {
+            scf.condition %go_a, %oa, %ap : i1, buffer, i64
+          } do(%oa: buffer, %ap: i64) {
             %kb = scalar.addi %ap, %ako_l : i64
             %ke = func.call @str_find(%response, %akc, %kb) : (buffer, buffer, i64) -> (i64)
             %ke_ok0 = scalar.cmpi sge, %ke, %c0 : i64
             %ke_ok1 = scalar.cmpi slt, %ke, %body_end : i64
             %ke_ok = scalar.andi %ke_ok0, %ke_ok1 : i1
-            %noa, %nap, %nac = scf.if %ke_ok -> (buffer, i64, i64) {
+            %noa, %nap = scf.if %ke_ok -> (buffer, i64) {
               %av_s = scalar.addi %ke, %akc_l : i64
               %avo_p = func.call @str_find(%response, %avo, %av_s) : (buffer, buffer, i64) -> (i64)
               %avo_ok0 = scalar.cmpi sge, %avo_p, %c0 : i64
               %avo_ok1 = scalar.cmpi slt, %avo_p, %body_end : i64
               %avo_ok = scalar.andi %avo_ok0, %avo_ok1 : i1
-              %ro1, %rp1, %rc1 = scf.if %avo_ok -> (buffer, i64, i64) {
+              %ro1, %rp1 = scf.if %avo_ok -> (buffer, i64) {
                 %vb = scalar.addi %avo_p, %avo_l : i64
                 %ve = func.call @str_find(%response, %avc, %vb) : (buffer, buffer, i64) -> (i64)
                 %ve_ok0 = scalar.cmpi sge, %ve, %c0 : i64
                 %ve_ok1 = scalar.cmpi sle, %ve, %body_end : i64
                 %ve_ok = scalar.andi %ve_ok0, %ve_ok1 : i1
-                %ro2, %rp2, %rc2 = scf.if %ve_ok -> (buffer, i64, i64) {
+                %ro2, %rp2 = scf.if %ve_ok -> (buffer, i64) {
                   %kl = scalar.subi %ke, %kb : i64
                   %vl = scalar.subi %ve, %vb : i64
                   %kr = func.call @json_range(%response, %kb, %kl) : (buffer, i64, i64) -> (buffer)
                   %vr = func.call @json_range(%response, %vb, %vl) : (buffer, i64, i64) -> (buffer)
-                  %kesc = func.call @json_escape(%kr) : (buffer) -> (buffer)
-                  %vesc = func.call @json_escape(%vr) : (buffer) -> (buffer)
-                  %need_c = scalar.cmpi sgt, %ac, %c0 : i64
-                  %sep = scf.select %need_c, %cm, %empty : buffer
-                  %q1 = func.call @join4(%oa, %sep, %qt, %kesc) : (buffer, buffer, buffer, buffer) -> (buffer)
-                  %q2 = func.call @join4(%q1, %qt, %cl, %qt) : (buffer, buffer, buffer, buffer) -> (buffer)
-                  %q3 = func.call @join4(%q2, %vesc, %qt, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+                  %p1 = func.call @join4(%oa, %x_po, %kr, %x_tend) : (buffer, buffer, buffer, buffer) -> (buffer)
+                  %p2 = func.call @join4(%p1, %vr, %x_pc, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
                   %after_v = scalar.addi %ve, %avc_l : i64
                   %next_ak = func.call @str_find(%response, %ako, %after_v) : (buffer, buffer, i64) -> (i64)
-                  %ac1 = scalar.addi %ac, %c1 : i64
-                  scf.yield %q3, %next_ak, %ac1 : buffer, i64, i64
+                  scf.yield %p2, %next_ak : buffer, i64
                 } else {
-                  scf.yield %oa, %body_end, %ac : buffer, i64, i64
+                  scf.yield %oa, %body_end : buffer, i64
                 }
-                scf.yield %ro2, %rp2, %rc2 : buffer, i64, i64
+                scf.yield %ro2, %rp2 : buffer, i64
               } else {
-                scf.yield %oa, %body_end, %ac : buffer, i64, i64
+                scf.yield %oa, %body_end : buffer, i64
               }
-              scf.yield %ro1, %rp1, %rc1 : buffer, i64, i64
+              scf.yield %ro1, %rp1 : buffer, i64
             } else {
-              scf.yield %oa, %body_end, %ac : buffer, i64, i64
+              scf.yield %oa, %body_end : buffer, i64
             }
-            scf.yield %noa, %nap, %nac : buffer, i64, i64
+            scf.yield %noa, %nap : buffer, i64
           }
-          %args_json = func.call @join(%obj_a, %rbr) : (buffer, buffer) -> (buffer)
-          %args_esc = func.call @json_escape(%args_json) : (buffer) -> (buffer)
-          %need_cm = scalar.cmpi sgt, %cnt, %c0 : i64
-          %sep = scf.select %need_cm, %cm, %empty : buffer
-          %p1 = func.call @join4(%acc, %sep, %ro, %name_esc) : (buffer, buffer, buffer, buffer) -> (buffer)
-          %p2 = func.call @join4(%p1, %rm, %args_esc, %rc) : (buffer, buffer, buffer, buffer) -> (buffer)
+          %need_nl = scalar.cmpi sgt, %cnt, %c0 : i64
+          %sep = scf.select %need_nl, %nl, %empty : buffer
+          %full = func.call @join4(%acc, %sep, %params_a, %x_close) : (buffer, buffer, buffer, buffer) -> (buffer)
           %nc1 = scalar.addi %cnt, %c1 : i64
-          scf.yield %p2, %nc1 : buffer, i64
+          scf.yield %full, %nc1 : buffer, i64
         } else {
           scf.yield %acc, %cnt : buffer, i64
         }
@@ -1085,8 +1078,36 @@ func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i6
       }
       scf.yield %na, %np, %nc : buffer, i64, i64
     }
-    %closed = func.call @join(%acc_f, %rb) : (buffer, buffer) -> (buffer)
-    scf.yield %closed : buffer
+    scf.yield %xml_f : buffer
+  } else {
+    scf.yield %empty : buffer
+  }
+  func.return %out : buffer
+}
+
+// Parse Hy4.1 XML tool calls via host tools.parse_xml so declared JSON Schema
+// parameter types (integer, number, boolean, array, object, null, numeric strings)
+// are preserved accurately.
+func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %z64 = scalar.constant 0 : i64
+  %sf, %st, %sc = func.call @members(%schemas) : (buffer) -> (buffer, i32, i64)
+  %has_schemas = scalar.cmpi ne, %sc, %z64 : i64
+  %rlen = buffer.length %response
+  %has_resp = index.cmp ne, %rlen, %o0 : offset
+  %can_parse = scalar.andi %has_schemas, %has_resp : i1
+  %out = scf.if %can_parse -> (buffer) {
+    %xml = func.call @hy41_calls_to_xml(%response) : (buffer) -> (buffer)
+    %xlen = buffer.length %xml
+    %has_xml = index.cmp ne, %xlen, %o0 : offset
+    %parsed = scf.if %has_xml -> (buffer) {
+      %recs = func.call @parse_xml(%schemas, %xml, %truncated) : (buffer, buffer, i64) -> (buffer)
+      scf.yield %recs : buffer
+    } else {
+      %ea0 = global.load @empty_arr : buffer
+      scf.yield %ea0 : buffer
+    }
+    scf.yield %parsed : buffer
   } else {
     %ea = global.load @empty_arr : buffer
     scf.yield %ea : buffer

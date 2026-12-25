@@ -77,13 +77,15 @@ Pre-packed Halogen Loom weights are published at
 [Quat3rnion/Hy4.1-Flash-INT4-Halogen-Loom](https://huggingface.co/Quat3rnion/Hy4.1-Flash-INT4-Halogen-Loom/tree/375f37c806db3d0dad8208e1ed58a68f6361c963)
 (`375f37c806db3d0dad8208e1ed58a68f6361c963`, pinned in `model.json`).
 
-To repack locally from `tencent/Hy4.1-flash-INT4` (produces `io.safetensors`, `dense.safetensors`, `dense_pf.safetensors`, `dfly.safetensors`, coalesced tile-major `experts_*.safetensors`, and hardlinks the 4 single-tensor Engram tables):
+To repack locally from `tencent/Hy4.1-flash-INT4` (produces `io.safetensors`, `dense.safetensors`, `dense_pf.safetensors`, `dfly.safetensors`, coalesced tile-major `experts_*.safetensors`, and hardlinks the 4 single-tensor Engram tables), first copy this package folder into a fresh destination directory so `model.json`, `llm_config.json`, `weights.loom`, `tokenizer.json`, and `program/` are present alongside `parameter/`:
 
 ```bash
-python3 packing/pack_hy41.py /path/to/Hy4.1-flash-INT4 /path/to/hy41-flash-served
+cp -a programs/Quat3rnion/hy41-flash /path/to/hy41-flash-served
+python3 /path/to/hy41-flash-served/packing/pack_hy41.py \
+  /path/to/Hy4.1-flash-INT4 /path/to/hy41-flash-served
 ```
 
-Keep the served directory on local NVMe storage so the 4 file-backed Engram shards (`engram_{1,11,21,31}.safetensors`, 126.7 GB total) have fast random reads.
+Keep `/path/to/hy41-flash-served` on local NVMe storage so the 4 file-backed Engram shards (`engram_{1,11,21,31}.safetensors`, 126.7 GB total) have fast random reads.
 
 ## Serving with Halogen
 
@@ -97,6 +99,7 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
   --security-opt seccomp=unconfined -p 8731:8731 \
   -v /path/to/hy41-flash-served:/models/hy41-flash:ro \
   -e HALOGEN_CHECKPOINT=/models/hy41-flash \
+  -e HALOGEN_LOOM_PRESET=chat -e HALOGEN_LOOM_MODE=native \
   ghcr.io/peonist-ai/halogen-flash-server:0.24.1
 ```
 
