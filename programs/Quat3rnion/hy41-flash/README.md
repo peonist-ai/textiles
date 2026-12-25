@@ -73,7 +73,11 @@ Evaluated end-to-end in `halogen-flash-server:0.24.1` across 16 diverse passages
 
 ## Weight Preparation
 
-Pack directly from `tencent/Hy4.1-flash-INT4` (produces `io.safetensors`, `dense.safetensors`, `dense_pf.safetensors`, `dfly.safetensors`, coalesced tile-major `experts_*.safetensors`, and hardlinks the 4 single-tensor Engram tables):
+Pre-packed Halogen Loom weights are published at
+[Quat3rnion/Hy4.1-Flash-INT4-Halogen-Loom](https://huggingface.co/Quat3rnion/Hy4.1-Flash-INT4-Halogen-Loom/tree/d68c5e2ccb4c464a34d4238186a15e72597c1e05)
+(`d68c5e2ccb4c464a34d4238186a15e72597c1e05`, pinned in `model.json`).
+
+To repack locally from `tencent/Hy4.1-flash-INT4` (produces `io.safetensors`, `dense.safetensors`, `dense_pf.safetensors`, `dfly.safetensors`, coalesced tile-major `experts_*.safetensors`, and hardlinks the 4 single-tensor Engram tables):
 
 ```bash
 python3 packing/pack_hy41.py /path/to/Hy4.1-flash-INT4 /path/to/hy41-flash-served
