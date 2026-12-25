@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "model": {
+    "id": "wenis/trellis2-4b",
+    "name": "Microsoft TRELLIS.2-4B (Image-to-3D)"
+  },
+  "origins": {
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "microsoft/TRELLIS.2-4B",
+      "revision": "af44b45f2e35a493886929c6d786e563ec68364d"
+    }
+  },
+  "programs": {
+    "source": {
+      "inputs": [
+        {
+          "path": "program/prepare.loom",
+          "data": [
+            "program/weights.loom"
+          ]
+        },
+        "program/control.loom",
+        "program/service.loom"
+      ],
+      "libraries": [
+        "program/config.loom",
+        "motif/random.loom",
+        "program/gemm_kernels.loom",
+        "program/stage0_birefnet.loom",
+        "program/stage0_dinov3.loom",
+        "program/dit_kernels.loom",
+        "program/dit_trellis2.loom",
+        "program/stage1_ss.loom",
+        "program/sparse_conv3d.loom",
+        "program/ovoxel_pack.loom",
+        "program/retain_helpers.loom",
+        "program/pipeline.loom"
+      ]
+    }
+  },
+  "services": {
+    "generate": {
+      "kind": "mesh",
+      "version": 1
+    }
+  },
+  "variants": {
+    "default": {
+      "services": {
+        "generate": {
+          "programs": [
+            "source"
+          ],
+          "parameters": {
+            "birefnet": {
+              "files": [
+                {
+                  "path": "parameter/birefnet_cl.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "dinov3": {
+              "files": [
+                {
+                  "path": "weights/dinov3/model.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "ss_flow": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "ss_dec": {
+              "files": [
+                {
+                  "path": "parameter/ss_dec_cl.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "shape_flow_512": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "shape_flow_1024": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "shape_dec": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "tex_flow_512": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "tex_flow_1024": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "tex_dec": {
+              "files": [
+                {
+                  "path": "weights/trellis2/ckpts/tex_dec_next_dc_f16c32_fp16.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            },
+            "t3d_meta": {
+              "files": [
+                {
+                  "path": "parameter/t3d_meta.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "default": {
+      "service": "generate",
+      "variant": "default",
+      "programs": "source",
+      "execution": {
+        "resolution": 512,
+        "steps": 12,
+        "pending_requests": 2
+      }
+    }
+  }
+}

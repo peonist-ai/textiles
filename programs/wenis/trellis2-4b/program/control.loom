@@ -1,0 +1,173 @@
+// TRELLIS.2-4B mesh ABI v1 control program.
+type.decl import("hal", "buffer") @HalBuffer
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+func.decl import("prepare") @workspace_limit(%stage: i32, %byte_length: i64)
+func.decl import("runner") @execute_4(%stage: i32, %request: ptr<@HalBuffer>, %input_rgba: ptr<@HalBuffer>, %output_ovoxel: ptr<@HalBuffer>, %workspace: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offset: i64, %length: i64) -> (i64)
+
+func.def public @prepare_request_mesh(%state: buffer, %resolution: i64, %steps: i64, %seed: i64, %fov_deg_bits: i64, %flags: i64, %img_w: i64, %img_h: i64) -> (buffer, i64, i64) {
+  %origin = index.constant 0 : offset
+  %sv = buffer.view %state[%origin] : buffer -> view<4xi64>
+  %def_rm = view.load %sv[0] : view<4xi64> -> i64
+  %def_steps = view.load %sv[1] : view<4xi64> -> i64
+
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %c512 = scalar.constant 512 : i64
+  %c1024 = scalar.constant 1024 : i64
+  %c50 = scalar.constant 50 : i64
+  %c64 = scalar.constant 64 : i64
+  %c4096 = scalar.constant 4096 : i64
+
+  %is_def_res = scalar.cmpi eq, %resolution, %zero64 : i64
+  %def_rm_b = scalar.cmpi ne, %def_rm, %zero64 : i64
+  %def_res = scf.select %def_rm_b, %c1024, %c512 : i64
+  %eff_res = scf.select %is_def_res, %def_res, %resolution : i64
+  %is_512 = scalar.cmpi eq, %eff_res, %c512 : i64
+  %is_1024 = scalar.cmpi eq, %eff_res, %c1024 : i64
+  %res_ok = scalar.ori %is_512, %is_1024 : i1
+
+  %is_def_s = scalar.cmpi eq, %steps, %zero64 : i64
+  %eff_steps = scf.select %is_def_s, %def_steps, %steps : i64
+  %s_ge = scalar.cmpi sge, %eff_steps, %one64 : i64
+  %s_le = scalar.cmpi sle, %eff_steps, %c50 : i64
+  %s_ok = scalar.andi %s_ge, %s_le : i1
+
+  %w_ge = scalar.cmpi uge, %img_w, %c64 : i64
+  %w_le = scalar.cmpi ule, %img_w, %c4096 : i64
+  %h_ge = scalar.cmpi uge, %img_h, %c64 : i64
+  %h_le = scalar.cmpi ule, %img_h, %c4096 : i64
+  %wh_ok0 = scalar.andi %w_ge, %w_le : i1
+  %wh_ok1 = scalar.andi %h_ge, %h_le : i1
+  %wh_ok = scalar.andi %wh_ok0, %wh_ok1 : i1
+
+  %ok0 = scalar.andi %res_ok, %s_ok : i1
+  %ok = scalar.andi %ok0, %wh_ok : i1
+  %ok32 = scalar.extui %ok : i1 to i32
+  %err = buffer.constant utf8("wenis/trellis2-4b requires resolution in {512, 1024}, steps in 1..50, and image 64..4096") : buffer
+  func.call @require(%ok32, %err) : (i32, buffer)
+
+  %res_mode = scf.select %is_1024, %one64, %zero64 : i64
+  %skip_bf = scalar.andi %flags, %one64 : i64
+
+  %mf512 = scalar.constant 4194304 : i64
+  %mf1024 = scalar.constant 16777216 : i64
+  %max_fine = scf.select %is_1024, %mf1024, %mf512 : i64
+  %out_data = scalar.muli %max_fine, %c64 : i64
+  %out_bytes = scalar.addi %c64, %out_data : i64
+
+  %plen = index.constant 64 : offset
+  %payload = buffer.alloca<private> align(8) %plen : buffer
+  %pv = buffer.view %payload[%origin] : buffer -> view<8xi64>
+  view.store %seed, %pv[0] : i64, view<8xi64>
+  view.store %res_mode, %pv[1] : i64, view<8xi64>
+  view.store %eff_steps, %pv[2] : i64, view<8xi64>
+  view.store %fov_deg_bits, %pv[3] : i64, view<8xi64>
+  view.store %skip_bf, %pv[4] : i64, view<8xi64>
+  view.store %img_w, %pv[5] : i64, view<8xi64>
+  view.store %img_h, %pv[6] : i64, view<8xi64>
+  view.store %max_fine, %pv[7] : i64, view<8xi64>
+
+  %sh40 = scalar.constant 40 : i64
+  %sh38 = scalar.constant 38 : i64
+  %sh30 = scalar.constant 30 : i64
+  %sh15 = scalar.constant 15 : i64
+  %k0 = scalar.shli %res_mode, %sh40 : i64
+  %k1 = scalar.shli %skip_bf, %sh38 : i64
+  %k2 = scalar.shli %eff_steps, %sh30 : i64
+  %k3 = scalar.shli %img_h, %sh15 : i64
+  %a0 = scalar.ori %k0, %k1 : i64
+  %a1 = scalar.ori %a0, %k2 : i64
+  %a2 = scalar.ori %a1, %k3 : i64
+  %tag = scalar.ori %a2, %img_w : i64
+  func.return %payload, %out_bytes, %tag : buffer, i64, i64
+}
+
+func.def public @prepare_batch_mesh(%state: buffer, %tags: buffer, %ranges: buffer, %payload: buffer) -> (i32, buffer) {
+  %origin = index.constant 0 : offset
+  %rv = buffer.view %ranges[%origin] : buffer -> view<1x2xi64>
+  %first = view.load %rv[0, 0] : view<1x2xi64> -> i64
+  %first_b = scalar.assume %first [range(%first, 0, 9223372036854775807)] : i64
+  %req_off = index.cast %first_b : i64 to offset
+
+  %sv = buffer.view %state[%origin] : buffer -> view<4xi64>
+  %cold_rm = view.load %sv[0] : view<4xi64> -> i64
+  %cold_s = view.load %sv[1] : view<4xi64> -> i64
+  %cold_h = view.load %sv[2] : view<4xi64> -> i64
+  %cold_w = view.load %sv[3] : view<4xi64> -> i64
+
+  %pv = buffer.view %payload[%req_off] : buffer -> view<8xi64>
+  %rm = view.load %pv[1] : view<8xi64> -> i64
+  %steps = view.load %pv[2] : view<8xi64> -> i64
+  %skip_bf = view.load %pv[4] : view<8xi64> -> i64
+  %img_w = view.load %pv[5] : view<8xi64> -> i64
+  %img_h = view.load %pv[6] : view<8xi64> -> i64
+
+  %zero64 = scalar.constant 0 : i64
+  %m0 = scalar.cmpi eq, %rm, %cold_rm : i64
+  %m1 = scalar.cmpi eq, %steps, %cold_s : i64
+  %m2 = scalar.cmpi eq, %img_h, %cold_h : i64
+  %m3 = scalar.cmpi eq, %img_w, %cold_w : i64
+  %m4 = scalar.cmpi eq, %skip_bf, %zero64 : i64
+  %a0 = scalar.andi %m0, %m1 : i1
+  %a1 = scalar.andi %m2, %m3 : i1
+  %a2 = scalar.andi %a0, %a1 : i1
+  %is_cold = scalar.andi %a2, %m4 : i1
+
+  %c0 = scalar.constant 0 : i32
+  %selected = scf.if %is_cold -> (i32) {
+    scf.yield %c0 : i32
+  } else {
+    %sh40 = scalar.constant 40 : i64
+    %sh38 = scalar.constant 38 : i64
+    %sh30 = scalar.constant 30 : i64
+    %sh15 = scalar.constant 15 : i64
+    %k0 = scalar.shli %rm, %sh40 : i64
+    %k1 = scalar.shli %skip_bf, %sh38 : i64
+    %k2 = scalar.shli %steps, %sh30 : i64
+    %k3 = scalar.shli %img_h, %sh15 : i64
+    %t0 = scalar.ori %k0, %k1 : i64
+    %t1 = scalar.ori %t0, %k2 : i64
+    %t2 = scalar.ori %t1, %k3 : i64
+    %tag = scalar.ori %t2, %img_w : i64
+    %root = buffer.constant utf8("generate_trellis2_mesh") : buffer
+    %st = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+    %ws_limit = scalar.constant 30064771072 : i64
+    func.call @workspace_limit(%st, %ws_limit) : (i32, i64)
+    %k_rm = buffer.constant utf8("t3d.res_mode") : buffer
+    %k_st = buffer.constant utf8("t3d.steps") : buffer
+    %k_ih = buffer.constant utf8("t3d.in_height") : buffer
+    %k_iw = buffer.constant utf8("t3d.in_width") : buffer
+    %k_sb = buffer.constant utf8("t3d.skip_birefnet") : buffer
+    %k_fv = buffer.constant utf8("t3d.fov_mdeg") : buffer
+    func.call @config_i64(%st, %k_rm, %rm) : (i32, buffer, i64)
+    func.call @config_i64(%st, %k_st, %steps) : (i32, buffer, i64)
+    func.call @config_i64(%st, %k_ih, %img_h) : (i32, buffer, i64)
+    func.call @config_i64(%st, %k_iw, %img_w) : (i32, buffer, i64)
+    func.call @config_i64(%st, %k_sb, %skip_bf) : (i32, buffer, i64)
+    func.call @config_i64(%st, %k_fv, %zero64) : (i32, buffer, i64)
+    scf.yield %st : i32
+  }
+  func.return %selected, %payload : i32, buffer
+}
+
+func.def public @generate_mesh(%first_part: i32, %part_count: i32, %cursor: i32, %output_bytes: i64, %request: ptr<@HalBuffer>, %input_rgba: ptr<@HalBuffer>, %output_ovoxel: ptr<@HalBuffer>, %workspace: ptr<@HalBuffer>) -> (i32) {
+  %part = scalar.addi %first_part, %cursor : i32
+  %work = func.call @execute_4(%part, %request, %input_rgba, %output_ovoxel, %workspace) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  %c1 = scalar.constant 1 : i32
+  %next = scalar.addi %cursor, %c1 : i32
+  %more = scalar.cmpi slt, %next, %part_count : i32
+  %result = scf.if %more -> (i32) {
+    scf.yield %next : i32
+  } else {
+    %c0 = scalar.constant 0 : i32
+    %offset = scalar.constant 0 : i64
+    %done = func.call @feedback(%c0, %output_ovoxel, %offset, %output_bytes) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    %terminal = scalar.constant -1 : i32
+    scf.yield %terminal : i32
+  }
+  func.return %result : i32
+}

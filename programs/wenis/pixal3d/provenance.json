@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "program": "wenis/pixal3d",
+  "authors": [
+    {
+      "github": "wenis"
+    }
+  ],
+  "license": "Apache-2.0",
+  "derived_from": [
+    {
+      "source": "https://github.com/TencentARC/Pixal3D",
+      "revision": "f7cf38429b0bd264f1995f0f8743a88b1c728b94",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of Pixal3D (master branch, TRELLIS.2 backbone): 2D->3D pixel-aligned ProjGrid back-projection, 5-token global DINOv3 cross-attention + proj_linear DiT conditioning, and shared SC-VAE shape/texture decoders."
+    },
+    {
+      "source": "https://github.com/microsoft/TRELLIS.2",
+      "revision": "75fbf0183001ed9876c8dbb35de6b68552ee08bd",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of the shared DINOv3-ViT-L/16 encoder, Sparse Structure 3D Conv decoder, 4-stage Sparse ConvNeXt SC-VAE shape/texture decoders, and O-Voxel dual-grid packer."
+    },
+    {
+      "source": "https://github.com/microsoft/MoGe",
+      "revision": "7ff472ddecc2f05fa2efc5396337b3e0de5f7247",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of MoGe v1 (MIT weights Ruicheng/moge-vitl, NOT non-commercial moge-2-vitl) DINOv2-ViT-L/14 + DPT head + robust camera focal/FOV solver."
+    },
+    {
+      "source": "https://github.com/valeoai/NAF",
+      "revision": "37f2dfc180f2de53d98bd601109c0da0dd6b0f43",
+      "license": "Apache-2.0",
+      "changes": "Clean-room Loom IR implementation of NAF guided 9x9 neighborhood cross-attention DINOv3 feature upsampler (512x512 and 1024x1024)."
+    },
+    {
+      "source": "https://github.com/ZhengPeng7/BiRefNet",
+      "revision": "f795b9a2a2a864aee77c33c8fe4d51348f720fbf",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of BiRefNet Swin-L foreground matting replacing non-commercial briaai/RMBG-2.0."
+    },
+    {
+      "source": "https://github.com/pwilkin/trellis.cpp",
+      "revision": "6b9d57fb556641497e5b1e09a4b6b021e9c551c5",
+      "license": "MIT",
+      "changes": "Structural reference for TRELLIS.2 dual-grid edge table conventions and C++ O-Voxel extraction; reimplemented cleanly in Loom IR and C++."
+    },
+    {
+      "source": "https://github.com/ROCm/hrx-loom-library",
+      "revision": "8966651c36f2895cd53ac904e32954f9213a4c55",
+      "license": "MIT",
+      "changes": "Unmodified motif/random.loom Philox4x32-10 RNG and Box-Muller templates; gfx1151 BF16/F16 WMMA GEMM and FlashAttention kernels adapted in program/gemm_kernels.loom."
+    }
+  ],
+  "weights": [
+    {
+      "repository": "TencentARC/Pixal3D",
+      "revision": "b0cb2e1b794cab9aa0ac38a95d794a4d9337437f",
+      "license": "MIT"
+    },
+    {
+      "repository": "Comfy-Org/Pixal3D",
+      "revision": "18e1dedea2294d98e81a74897e6e760fb268ac07",
+      "license": "MIT"
+    },
+    {
+      "repository": "microsoft/TRELLIS.2-4B",
+      "revision": "af44b45f2e35a493886929c6d786e563ec68364d",
+      "license": "MIT"
+    },
+    {
+      "repository": "microsoft/TRELLIS-image-large",
+      "revision": "25e0d31ffbebe4b5a97464dd851910efc3002d96",
+      "license": "MIT"
+    },
+    {
+      "repository": "Ruicheng/moge-vitl",
+      "revision": "ad326bfb61facd6c52b5a825bc1e34d7c97d9672",
+      "license": "MIT"
+    },
+    {
+      "repository": "ZhengPeng7/BiRefNet",
+      "revision": "ee8863f3d5a45cee9a24359528309b5b8b8ced06",
+      "license": "MIT"
+    },
+    {
+      "repository": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+      "revision": "ea8dc2863c51be0a264bab82070e3e8836b02d51",
+      "license": "Meta DINOv3 License"
+    }
+  ],
+  "third_party_files": [
+    {
+      "path": "motif/random.loom",
+      "source": "https://github.com/ROCm/hrx-loom-library/blob/8966651c36f2895cd53ac904e32954f9213a4c55/motif/random.loom",
+      "license": "MIT"
+    }
+  ],
+  "loom_version": "hrx-system halogen/mesh-v1 (8eac71c644, mesh service ABI v1)",
+  "tested_with": "AMD Strix Halo (gfx1151, 124 GiB unified memory, sh2) via trellis3d_eval and flash_serve-loom + serve_api.py at 512 and 1024 resolutions"
+}
