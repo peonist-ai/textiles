@@ -13,7 +13,7 @@
     "prepared": {
       "kind": "hf",
       "repository": "Quat3rnion/Hy4.1-Flash-INT4-Halogen-Loom",
-      "revision": "d68c5e2ccb4c464a34d4238186a15e72597c1e05"
+      "revision": "375f37c806db3d0dad8208e1ed58a68f6361c963"
     }
   },
   "services": {
