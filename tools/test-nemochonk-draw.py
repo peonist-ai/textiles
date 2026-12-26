@@ -36,7 +36,7 @@ def record(length, start, cursor, flags, temperature=0.0, top_p=1.0, top_k=0, se
     return [length, start, bits(temperature), row, cursor, bits(top_p), flags, top_k, seed]
 
 
-def meta(records, rows=4, eos=2):
+def meta(records, rows=8, eos=2):
     out = np.zeros(4 + 9 * rows, "<i4")
     out[:2] = len(records), eos
     for i, words in enumerate(records):
@@ -417,8 +417,8 @@ func.def @publish(%meta: buffer, %plan: buffer, %ordinary: buffer, %results: buf
                     progress[s, 5] = 100 + row
                     row += 1
             packed[3] = total
-            buffers = dict(meta=original, packed=40, tokens=4096 * 8, preds=np.arange(100, 108, dtype="<i4"),
-                           results=40, committed=40, replay=40)
+            buffers = dict(meta=original, packed=76, tokens=4096 * 8, preds=np.arange(100, 108, dtype="<i4"),
+                           results=80, committed=76, replay=80)
             launches = [("vpf_pack_meta", [], ["meta", "packed"]),
                         ("g_spec_accept", [4, 8, 4096], ["packed", "tokens", "preds", "results", "committed", "replay"]),
                         ("vpf_restore_committed", [], ["meta", "committed"])]
@@ -441,7 +441,7 @@ def drafts(module):
                 dict(temperature=1.0, top_k=1 << 30 | 3), dict(temperature=1.0, top_p=1e-6)]
     for case in range(9):
         lanes = (1, 2, 4)[case % 3]
-        stored = rng.integers(0, 16, (4, BANDS)) + 16 * rng.integers(0, 9, (4, BANDS))  # Only the low four bits count.
+        stored = rng.integers(0, 16, (8, BANDS)) + 16 * rng.integers(0, 9, (8, BANDS))  # Only the low four bits count.
         rows = rng.permutation(4)[:lanes].astype("<i4")
         x = rng.normal(-12, 2, (lanes, PREFIX + BANDS)).astype("<f4")
         tokens = np.full(4096 * 8, 7, "<i4")
@@ -465,7 +465,7 @@ def drafts(module):
 
 def chain(module):
     """Exercise the runtime picker, including a runner-up in the winner's own stripe."""
-    bands = np.zeros((4, BANDS), "<i4")
+    bands = np.zeros((8, BANDS), "<i4")
     bands[3, 0] = 11
     ids = np.r_[np.arange(PREFIX), PREFIX + 16 * np.arange(BANDS) + bands[3]]
     count = 0
@@ -514,7 +514,7 @@ def filtered_drafts(module):
             want = tokens.copy()
             want[1:2 * lanes:2] = expected
             buffers = dict(meta=meta(words), row=np.arange(lanes, dtype="<i4"), tokens=tokens,
-                           draft_x=np.tile(full[:PREFIX + BANDS], (lanes, 1)), carry=np.zeros((4, BANDS), "<i4"))
+                           draft_x=np.tile(full[:PREFIX + BANDS], (lanes, 1)), carry=np.zeros((8, BANDS), "<i4"))
             module.case(f"{name}_{lanes}", buffers,
                         [(f"mtp_short_pick_{lanes}", [], ["meta", "row", "draft_x", "tokens", "carry"])], dict(tokens=want))
             total += lanes

@@ -27,6 +27,8 @@ def check_package(tmp):
     assert list(variants) == ["stock", "abliterated"]
     assert launch(NEMO, tmp)[-1].endswith(HALOGEN_02311_DIGEST)
     assert launch(NEMO, tmp, dflash=True)[-1].endswith(HALOGEN_0242_DIGEST)
+    cmd8 = launch(NEMO, tmp, slots=8)
+    assert "HALOGEN_KV_SLOTS=8" in cmd8 and cmd8[-1].endswith(HALOGEN_0242_DIGEST)
     base = (SOURCE / "program/llm.loom").read_text()
     assert '"dflash.' not in base
     assert not (SOURCE / "draft").exists()
@@ -59,7 +61,7 @@ def check_package(tmp):
     assert text.count("kernel.launch @draft_limit_history(") == 1
     assert text.count("kernel.launch @draft_publish_8(") == 4
     assert text.count("kernel.launch @draft_publish_2048(") == 1
-    end = 51036416 + 4 * 5 * 2048 * 4 * 128 * 2
+    end = 51036416 + 8 * 5 * 2048 * 4 * 128 * 2
     assert text.count(f"index.constant {end} : offset") == 5
     assert f"scalar.constant {end + 16} : i64" in (package / "program/storage.loom").read_text()
 
@@ -89,7 +91,6 @@ def check_package(tmp):
 
     assert set(new) - set(old) == launches(text) - launches(base)
     assert {name for name in old if new.get(name) != old[name]} == {
-        "v8_moe_w1",
         "hist_append_multi",
         "ngram_propose_1",
     }
@@ -120,13 +121,13 @@ def check_install(tmp):
         assert checkpoint == tmp / "local.safetensors"
         card["model"]["name"] += " + adaptive DFlash2"
 
-    for variant, suffix, origin_key in (
-        (None, "-dflash", "prepared"),
-        ("abliterated", "-abliterated-dflash", "prepared_abliterated"),
+    for variant, suffix, origin_key, slots in (
+        (None, "-dflash", "prepared", None),
+        ("abliterated", "-abliterated-dflash", "prepared_abliterated", 8),
     ):
         args = SimpleNamespace(
             dest=tmp / "models", variant=variant, weights=None, dflash=True,
-            dflash_checkpoint=tmp / "local.safetensors", cache_dir=None, run=False,
+            dflash_checkpoint=tmp / "local.safetensors", cache_dir=None, slots=slots, run=False,
         )
         with (
             patch("install.subprocess.run", side_effect=stage) as calls,
@@ -141,7 +142,9 @@ def check_install(tmp):
         assert pack.call_count == 1 and card["model"]["name"].endswith(" + adaptive DFlash2")
         download = calls.call_args.args[0]
         assert download[2] == pin["repository"] and download[-3] == pin["revision"]
-        assert HALOGEN_0242_DIGEST in (dst / "run.sh").read_text()
+        runner = (dst / "run.sh").read_text()
+        assert HALOGEN_0242_DIGEST in runner
+        assert f"HALOGEN_KV_SLOTS={slots or 4}" in runner
 
 
 def check_pack(tmp):
@@ -199,14 +202,14 @@ def kernel(text, name):
             "workgroups(%route_x,", f"workgroups({groups},"
         )
         body = header + "} launch(" + code
-    # The four-word descriptor can be tested without allocating 93 MB per case.
-    return body.replace("index.constant 92979456 : offset", "index.constant 0 : offset")
+    # The four-word descriptor can be tested without allocating 135 MB per case.
+    return body.replace("index.constant 134922496 : offset", "index.constant 0 : offset")
 
 
-def metadata(start, size=8, spans=1, owner=0, seed=4279, credit=8, fresh=False):
-    meta = np.zeros(40, "<i4")
+def metadata(start, size=8, spans=1, owner=0, seed=4279, credit=8, fresh=False, selected=True):
+    meta = np.zeros(76, "<i4")
     meta[:4] = [spans, 2, 0, spans * size]
-    flags = (4 | (credit << 8) if credit else 0) | (64 if fresh else 0)
+    flags = (1 if selected else 0) | (4 | (credit << 8) if credit else 0) | (64 if fresh else 0)
     for i in range(spans):
         at = 4 + 9 * i
         meta[at : at + 9] = [size, start, 0, owner + i, i * size, 0, flags, 0, seed]
@@ -333,12 +336,16 @@ def gpu_checks(text, tmp):
         check("flag", ints(int(length > 0)))
         end()
 
-    # A one-token tail retains the 4096-token prefill's suffix only within the
-    # same request. Restoring at the exact same row, seed and position is new.
-    for fresh, retained in ((False, 2048), (True, 1)):
-        case(f"prefill_tail_{retained}")
-        data("first", metadata(0, 4096, credit=0, fresh=True))
-        data("tail", metadata(4096, 1, credit=0, fresh=fresh))
+    # A one-token tail retains the 4096-token prefill's suffix when the 4096 chunk
+    # is selected, and cleanly drops non-final chunks (selected=False) with zero stale state.
+    for fresh, sel_first, retained, tag in (
+        (False, True, 2048, "2048"),
+        (True, True, 1, "1"),
+        (False, False, 1, "nonfinal"),
+    ):
+        case(f"prefill_tail_{tag}")
+        data("first", metadata(0, 4096, credit=0, fresh=True, selected=sel_first))
+        data("tail", metadata(4096, 1, credit=0, fresh=fresh, selected=True))
         data("state", fill(4, 0))
         data("prior", fill(4))
         data("omega", np.ones(64, "<f4"))
@@ -348,6 +355,8 @@ def gpu_checks(text, tmp):
             call("draft_begin_epoch", "state", "prior")
             call(f"dflash_prompt_map_{rows}", name, "omega", name + "_pos", name + "_phase")
             call(f"draft_publish_{rows}", "state", "prior", name, name + "_pos")
+        if not sel_first:
+            check("first_pos", fill(2048))
         check("state", ints(retained, 4097, 0, 4279))
         end()
 
@@ -372,6 +381,7 @@ def gpu_checks(text, tmp):
         data("freq", np.ones(64, "<f4"))
         data("pos", fill(8, -7))
         data("phase", np.zeros(8 * 128, "<f4"))
+        data("active", fill(1, -7))
         data("state", ints(length, prev_end, row, seed))
         data("prior", fill(4))
         data("geo", ints(2048, 2048, 0))
@@ -380,11 +390,12 @@ def gpu_checks(text, tmp):
         call("draft_limit_history", "prior", "meta", "geo", "flag")
         check("geo", ints(valid, 4096 - valid, 0))
         check("flag", ints(route if valid else 0))
-        call("dflash_commit_map", "meta", "pack", "committed", "freq", "pos", "phase")
+        call("dflash_commit_map", "meta", "pack", "committed", "freq", "pos", "phase", "active")
         written = fill(8)
         if spans == 1:
             written[:3] = [4096, 4097, 4098]
         check("pos", written)
+        check("active", ints(1 if spans == 1 else 0))
         call("draft_publish_8", "state", "prior", "meta", "pos")
         new_length = min(2048, valid + 3) if spans == 1 else 0
         check("state", ints(new_length, 4099 if spans == 1 else 4096, 0, 4279))
@@ -420,18 +431,18 @@ def gpu_checks(text, tmp):
         )
     ):
         case(f"proposer_{i}_{prior}")
-        data("meta", metadata(len(history), size, owner=3, credit=credit, fresh=prior == "rebind"))
-        carry = np.zeros((4, 332032 // 4), "<i4")
-        carry[3, 331776 // 4 : 331776 // 4 + 4] = [len(history) - 2, score, 4279, 46170001]
+        data("meta", metadata(len(history), size, owner=7, credit=credit, fresh=prior == "rebind"))
+        carry = np.zeros((8, 332032 // 4), "<i4")
+        carry[7, 331776 // 4 : 331776 // 4 + 4] = [len(history) - 2, score, 4279, 46170001]
         if matched:
-            carry[3, 69632 // 4 : 69632 // 4 + len(history)] = history
+            carry[7, 69632 // 4 : 69632 // 4 + len(history)] = history
         data("carry", carry)
         tokens = fill(128)
         tokens[0] = 6
         data("tok", tokens)
         data("need", fill(1))
         prev_end = len(history) - 1 if prior == "gap" else len(history)
-        data("state", ints(prev_end, prev_end, 3, 4279))
+        data("state", ints(prev_end, prev_end, 7, 4279))
         data("prior", fill(4))
         if prior == "seam":
             call("draft_reset_epoch", "state", "prior")
@@ -491,15 +502,15 @@ def gpu_checks(text, tmp):
     # other row drains. Same-seed restore and fresh prompts both release it.
     for i, (seed, start, wanted) in enumerate(((4279, None, 5), (4280, None, 0), (4279, 0, 0), (4279, 6, 0))):
         case(f"mixed_to_solo_{i}")
-        data("multi", metadata(3, size=4, spans=2, owner=2))
+        data("multi", metadata(3, size=4, spans=2, owner=6))
         data("tokens", np.arange(32, dtype="<i4") + 4)
-        data("carry", np.zeros((4, 332032 // 4), "<i4"))
+        data("carry", np.zeros((8, 332032 // 4), "<i4"))
         call("hist_append_multi", "multi", "tokens", "carry")
         if start is not None:
-            data("fresh", metadata(start, size=7 - start, owner=3, credit=0, fresh=start > 0))
+            data("fresh", metadata(start, size=7 - start, owner=7, credit=0, fresh=start > 0))
             call("hist_append_multi", "fresh", "tokens", "carry")
-        data("single", metadata(7, owner=3, seed=seed))
-        data("state", ints(1, 7, 3, seed))
+        data("single", metadata(7, owner=7, seed=seed))
+        data("state", ints(1, 7, 7, seed))
         data("need", fill(1))
         call("ngram_propose_1", "single", "tokens", "carry", "need", "state")
         check("need", ints(wanted))

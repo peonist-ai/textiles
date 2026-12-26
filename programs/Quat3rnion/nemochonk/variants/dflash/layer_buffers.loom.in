@@ -6,7 +6,5 @@
   %dg_p${layer}_2 = buffer.alloca<global> align(256) %dg_p${layer}_2_bytes : buffer
   %dg_p${layer}_3_bytes = index.constant 24576 : offset
   %dg_p${layer}_3 = buffer.alloca<global> align(256) %dg_p${layer}_3_bytes : buffer
-  %dg_p${layer}_4_bytes = index.constant 393216 : offset
-  %dg_p${layer}_4 = buffer.alloca<global> align(256) %dg_p${layer}_4_bytes : buffer
   %dg_p${layer}_5_bytes = index.constant 98304 : offset
   %dg_p${layer}_5 = buffer.alloca<global> align(256) %dg_p${layer}_5_bytes : buffer

@@ -226,8 +226,8 @@
       "variant": "native",
       "programs": "source",
       "execution": {
-        "rows": 4,
-        "max_sessions": 4,
+        "rows": 8,
+        "max_sessions": 8,
         "context_capacity": 1048576,
         "prefill_capacity": 4096,
         "max_tokens": 128,

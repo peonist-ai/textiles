@@ -100,7 +100,8 @@ func.def public @prepare_weight(%key: buffer) -> (i64) {
         %st_h = func.call @stage(%rt_h, %z64) : (buffer, i64) -> (i32)
         %cf_h = global.load @q1k_cfg : buffer
         func.call @config_i64(%st_h, %cf_h, %inoff) : (i32, buffer, i64)
-        %sz_h = scalar.constant 554708992 : i64
+        // 452,984,832 (Q4) + 68,157,440 (2048-col Q1K) + 8,192 (dims) + 12,288 (mu)
+        %sz_h = scalar.constant 521162752 : i64
         scf.yield %sz_h : i64
       } else {
         scf.yield %z64 : i64

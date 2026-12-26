@@ -269,7 +269,7 @@ def source_fragments(directory):
         return Template((directory / f"{name}.loom.in").read_text(encoding="utf-8"))
 
     projection = template("projection")
-    shapes = ((768, 3072), (2560, 3072), (3072, 2048), (12288, 3072), (3072, 6144))
+    shapes = ((768, 3072), (2560, 3072), (3072, 2048), (3072, 6144))
     yield "projections", "".join(
         projection.substitute(rows=n, cols=k, groups=n // 64, tiles=n // 16, scales=k // 64)
         for n, k in shapes
@@ -277,9 +277,19 @@ def source_fragments(directory):
     context = template("prompt_context")
     for rows in (8, 2048):
         yield f"prompt_{rows}", context.substitute(rows=rows, packets=rows // 8)
-    for name in ("layer_params", "layer_buffers", "layer_forward"):
+    for name in ("layer_params", "layer_buffers"):
         block = template(name)
         yield name, "".join(block.substitute(layer=i) for i in range(5))
+    forward = template("layer_forward")
+    yield "layer_forward", "".join(
+        forward.safe_substitute(
+            layer=i,
+            post_mlp_kernel="graph_conv_add_rms" if i < 4 else "graph_conv_add_finish",
+            post_mlp_norm=f"%dg_inorm{i + 1}" if i < 4 else "%dg_full_norm",
+            post_mlp_out="%dg_normalized" if i < 4 else "%dg_hidden",
+        )
+        for i in range(5)
+    )
 
 
 def apply_sources(package):

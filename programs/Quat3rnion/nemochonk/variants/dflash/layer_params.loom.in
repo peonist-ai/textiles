@@ -3,10 +3,6 @@
   %dg_qnorm${layer} = command.parameter %weights, "dflash.graph.qnorm${layer}" : view<1024xi8>
   %dg_ab${layer} = command.parameter %weights, "dflash.graph.ab${layer}" : view<49152xi8>
   %dg_mb${layer} = command.parameter %weights, "dflash.graph.mb${layer}" : view<49152xi8>
-  %dg_keys${layer}_bytes = index.constant 2105344 : offset
-  %dg_keys${layer} = buffer.alloca<global> align(256) %dg_keys${layer}_bytes : buffer
-  %dg_values${layer}_bytes = index.constant 2105344 : offset
-  %dg_values${layer} = buffer.alloca<global> align(256) %dg_values${layer}_bytes : buffer
   %dg_w${layer}_0 = command.parameter %weights, "dflash.graph.w${layer}_0" : view<1179648xi8>
   %dg_s${layer}_0 = command.parameter %weights, "dflash.graph.s${layer}_0" : view<73728xi8>
   %dg_w${layer}_1 = command.parameter %weights, "dflash.graph.w${layer}_1" : view<3932160xi8>

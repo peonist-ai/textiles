@@ -124,13 +124,15 @@ def weights(card, origin, override):
     return repo, revision, paths
 
 
-def launch(model, dest, cache_dir=None, *, dflash=False):
+def launch(model, dest, cache_dir=None, *, dflash=False, slots=4):
     image = "ghcr.io/peonist-ai/halogen-flash-server"
     tag = ":latest"
     env = ["HALOGEN_CHECKPOINT=/models/package", "HALOGEN_LOOM_PRESET=chat"]
     if model == NEMO:
-        tag = HALOGEN_0242_DIGEST if dflash else HALOGEN_02311_DIGEST
-        env += ["HALOGEN_LOOM_MODE=native", "HALOGEN_KV_SLOTS=4",
+        if slots not in (2, 4, 8):
+            raise ValueError(f"Unsupported NemoChonk slot count: {slots} (expected 2, 4, or 8)")
+        tag = HALOGEN_0242_DIGEST if (dflash or slots > 4) else HALOGEN_02311_DIGEST
+        env += ["HALOGEN_LOOM_MODE=native", f"HALOGEN_KV_SLOTS={slots}",
                 "HALOGEN_MAX_TOKENS_DEFAULT=8192", "HALOGEN_MAX_TOKENS_CAP=65536"]
     cmd = ["podman", "run", "--rm", "--device", "/dev/kfd", "--device", "/dev/dri",
            "--group-add", "keep-groups", "--security-opt", "seccomp=unconfined",
@@ -193,6 +195,16 @@ def install(checkout, model, args, interactive=False):
     if dest.is_relative_to(ROOT) or dest.exists() or ":" in str(dest):
         raise ValueError(f"Choose a new location outside the repository: {dest}")
 
+    slots = getattr(args, "slots", None)
+    if slots is not None:
+        if model != NEMO:
+            raise ValueError("--slots is only supported for Quat3rnion/nemochonk")
+        max_sessions = card["presets"]["chat"].get("execution", {}).get("max_sessions", 4)
+        if slots > max_sessions:
+            raise ValueError(f"--slots {slots} exceeds package max_sessions ({max_sessions})")
+    else:
+        slots = 4
+
     cache_dir = None
     if args.cache_dir is not None:
         execution = card["presets"]["chat"].get("execution", {})
@@ -235,7 +247,7 @@ def install(checkout, model, args, interactive=False):
                 nemochonk_dflash.build(package, card, checkpoint)
             (package / "model.json").write_text(json.dumps(card, indent=2) + "\n")
         runner = package / "run.sh"
-        command = launch(model, dest, cache_dir, dflash=args.dflash)
+        command = launch(model, dest, cache_dir, dflash=args.dflash, slots=slots)
         runner.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
         runner.chmod(0o755)
         if cache_dir is not None:
@@ -263,6 +275,8 @@ def main():
                         help="use a local pinned DFlash2 model.safetensors instead of downloading it")
     parser.add_argument("--cache-dir", type=Path,
                         help="NemoChonk: create a private 64 GiB disk cache for conversation state")
+    parser.add_argument("--slots", type=int, choices=(2, 4, 8),
+                        help="NemoChonk: concurrent KV session slots (2, 4, or 8; default: 4)")
     parser.add_argument("--run", action="store_true", help="start Halogen after installation")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as checkout:

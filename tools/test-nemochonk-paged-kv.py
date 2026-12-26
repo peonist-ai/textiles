@@ -293,36 +293,49 @@ DSA_BOUNDARIES = (0, 15, 16, 63, 64, 2047, 2048)
 
 def short_selection(code):
     """Short and idle rows must leave the selector output untouched, without reading scores."""
-    sel = "dsa256_select_k" if "dsa256_select_k" in code else "dsa128_select_k"
-    width = 256 if sel == "dsa256_select_k" else 128
+    sel = ("dsa512_select_k" if "dsa512_select_k" in code else
+           "dsa256_select_k" if "dsa256_select_k" in code else "dsa128_select_k")
+    width = 512 if sel == "dsa512_select_k" else 256 if sel == "dsa256_select_k" else 128
     pos = np.full(width, -1, "<i4")
     pos[:len(DSA_BOUNDARIES) - 1] = DSA_BOUNDARIES[:-1]
     ids = np.full((width, 2048), -2, "<i4")
     run(code, sel, {"%pos": Buffer(pos.view("u1")), "%scores": Buffer(np.empty(0, "u1")),
-                    "%indices": Buffer(ids.ravel().view("u1"))}, 32 if width == 256 else 128)
+                    "%indices": Buffer(ids.ravel().view("u1"))}, 40 if width == 512 else 32 if width == 256 else 128)
     assert (ids == -2).all(), "short rows wrote top-k scratch"
 
 
-def plan(tokens, draft):
-    """Token slots over two rows that forked at a page boundary, a third row, and idle slots.
+def plan(tokens, draft, *, upper=False, max_spans=4):
+    """Token slots over rows that forked at a page boundary, another row, and idle slots.
 
     Row 0 maps nothing. Kernels fall back to it for idle slots, so it must not be read.
     """
-    starts = {2: 2176, 1: 5120, 3: 4095}
-    counts = {1: [(2, 1)], 2: [(2, 2)], 4: [(2, 2), (1, 1)], 8: [(2, 3), (1, 1), (3, 2)], 16: [(2, 9), (1, 3), (3, 2)]}.get(
-        tokens, [(2, 19), (1, 3), (3, 7)])
-    if tokens == 2 and draft:
-        counts = [(2, 1)]
+    if upper:
+        starts = {5: 2176, 6: 5120, 7: 4095, 4: 2240, 2: 2176, 1: 5120, 3: 4095}
+        counts = {
+            8: [(5, 1), (6, 1), (7, 1), (4, 1), (2, 1), (1, 1), (3, 1)] if draft else [(5, 3), (6, 1), (7, 2)],
+            16: [(5, 3), (6, 2), (7, 2), (4, 2), (2, 2), (1, 1), (3, 2)],
+        }.get(tokens, [(5, 19), (6, 3), (7, 7), (4, 5), (2, 4)])
+    else:
+        starts = {2: 2176, 1: 5120, 3: 4095}
+        counts = {
+            1: [(2, 1)],
+            2: [(2, 2)],
+            4: [(2, 1), (1, 1), (3, 1)] if draft else [(2, 2), (1, 1)],
+            8: [(2, 1), (1, 1), (3, 1)] if draft else [(2, 3), (1, 1), (3, 2)],
+            16: [(2, 3), (1, 1), (3, 2)],
+        }.get(tokens, [(2, 19), (1, 3), (3, 7)])
+        if tokens == 2 and draft:
+            counts = [(2, 1)]
     pos, row, records, cursor = np.full(tokens, -1, "<i4"), np.full(tokens, -1, "<i4"), [], 0
     for r, n in counts:
         pos[cursor:cursor + n] = np.arange(n) + starts[r] - draft
         row[cursor:cursor + n] = r
         records.append([n, starts[r], 0, r, cursor, 0, 0, 0, 0])
         cursor += n
-    meta = np.zeros(4 + 36, "<i4")
+    meta = np.zeros(4 + 9 * max_spans, "<i4")
     meta[0] = len(records)
     meta[4:4 + 9 * len(records)] = np.ravel(records)
-    if draft and tokens in (2, 4):  # The drafter packs slots by span. Its first span can be idle.
+    if draft and tokens in (2, 4, 8):  # The drafter packs slots by span. Its first span can be idle.
         pos, row = np.roll(pos, 1), np.roll(row, 1)
     ends = {r: starts[r] + n for r, n in counts}
     return pos, row, meta, ends, starts, cursor
@@ -333,13 +346,118 @@ def planes(draft):
     return {k: base + v for k, v in FLAT_AT.items()}
 
 
+def _make_pack_meta(meta, live, max_spans):
+    spans = meta[4:4 + 9 * max_spans].reshape(max_spans, 9)
+    pad = 6 if max_spans == 4 else 14
+    return np.concatenate([[live, meta[0]], spans[:, 4], spans[:, 0], np.zeros(pad)]).astype("<i4")
+
+
+def _upper_slot_check(paged, name):
+    """Verify 8-slot kernels (dsa512/256_score_m, dsa16c_*, dsa8*_carry_*) on upper rows 4..7."""
+    draft, body = "_carry_" in name, paged[name][3]
+    rng = np.random.default_rng(zlib.crc32((name + ":upper8").encode()))
+    tokens = int(re.match(r"dsa(\d+)", name)[1])
+    tokens = 4096 if tokens == 2048 else tokens
+    pos, row, meta, ends, starts, live = plan(tokens, draft, upper=True, max_spans=8)
+    fork = starts[5] // PAGE
+    pages, taken = rng.permutation(POOL // PAGE), fork
+    n_rows = 8
+    table_hdr = n_rows * 40
+    table = np.zeros(table_hdr + n_rows * CONTEXT // PAGE * 4, "u1")
+    origins = table[:table_hdr].view("<i8").reshape(n_rows, 5)
+    maps = table[table_hdr:].view("<i4").reshape(n_rows, -1)
+    origins[:, 4] = table_hdr + np.arange(n_rows) * CONTEXT // PAGE * 4
+    maps[:] = pages[-1]
+    pool = np.zeros(680 * POOL * (LAYER + 1), "u1")
+    readable, writable = np.zeros(len(pool), bool), np.zeros(len(pool), bool)
+    shift = int(draft)
+    for r, end in ends.items():
+        count = -(-end // PAGE)
+        shared = fork if r in (5, 6) else 0
+        maps[r, :shared] = pages[:shared]
+        maps[r, shared:count] = pages[taken:taken + count - shared]
+        taken += count - shared
+        used = np.arange(end - shift)
+        where_r = maps[r, (used + shift) // PAGE].astype("i8") * PAGE + (used + shift) % PAGE
+        for key, width in WIDTHS.items():
+            first = 680 * POOL * LAYER + GAPS[key] * POOL
+            data = (rng.integers(-127, 128, (len(used), width), "i1").view("u1") if len(key) == 1 else
+                    rng.uniform(0.001, 0.02, (len(used), width // 2)).astype("<f2").view("u1").reshape(len(used), width))
+            pool[first:first + POOL * width].reshape(-1, width)[where_r] = data
+            for mask, begin in ((readable, 0), (writable, starts[r] // PAGE)):
+                mask[first:first + POOL * width].reshape(-1, PAGE * width)[maps[r, begin:count]] = True
+    assert np.array_equal(maps[5, :fork], maps[6, :fork]) and maps[5, fork] != maps[6, fork]
+    cache = set(re.findall(rf"buffer\.view (%\w+)\[[^\]]*\] : buffer -> {KV}", body))
+    arguments, orig = {}, {}
+    for parameter, kind in paged[name][0]:
+        if kind == "offset":
+            key = "V" if "v_off" in parameter or "_value" in name else "I" if re.search("knorm|score(_|$)", name) else "K"
+            arguments[parameter] = (680 * LAYER + GAPS[key]) * POOL
+        elif parameter in cache:
+            arguments[parameter] = Buffer(pool, readable, writable)
+        elif parameter == "%row_origins":
+            arguments[parameter] = Buffer(table)
+        else:
+            shapes = re.findall(rf"buffer\.view {re.escape(parameter)}\[[^\]]*\] : buffer -> view<([\dx]+)x(\w+)>", body)
+            size, vkind = max((int(np.prod([int(d) for d in s.split("x")])), k) for s, k in shapes)
+            short = parameter.strip("%")
+            if short in ("positions", "pos", "buf_pos"):
+                data = pos
+            elif short == "row_of_tok":
+                data = row
+            elif short in ("meta", "r_meta"):
+                data = meta
+            elif short in ("pack_meta", "w_pm"):
+                data = _make_pack_meta(meta, live, 8)
+            elif short == "need_mtp":
+                data = np.ones(size, "<i4")
+            elif short in ("buf_indices", "topk"):
+                last = np.maximum(pos, 0)[:, None]
+                data = (rng.random((tokens, 2048)) * (last + 1)).astype("<i4")
+                data[:, ::17], data[:, 5::97], data[:, 1] = -1, CONTEXT - 1, last[:, 0]
+            elif size > 1 << 24:
+                data = np.zeros(size, TYPES[vkind])
+            elif vkind == "bf16":
+                data = (rng.normal(size=size).astype("<f4").view("<u4") >> 16).astype("<u2")
+            else:
+                data = rng.normal(size=size).astype(TYPES[vkind])
+            raw = data.reshape(-1).view("u1")
+            orig[parameter] = raw.copy()
+            arguments[parameter] = Buffer(raw.copy())
+    if name in ("dsa512_score_m", "dsa256_score_m"):
+        groups = [(0, y, 0) for y in (0, 1, 17, 42, 79)]
+    elif name == "dsa8_score":
+        groups = [(0, y, z) for z in range(7) for y in (0, 1, 543, 544, 1023, 1279)]
+    elif name == "dsa16c_score":
+        groups = [(0, y, z) for z in range(7) for y in (0, 68, 127, 159)]
+    elif name == "dsa16c_scores":
+        groups = [(g, t, 0) for t in (0, 5, 10, 13) for g in (0, 1, 127, 511)]
+    elif name == "dsa16c_value":
+        groups = [(x, t, 0) for t in (0, 5, 10, 13) for x in (0, 1, 30, 31)]
+    elif name == "dsa8_carry_score":
+        groups = [(0, y, z) for z in range(1, 8) for y in (0, 543, 544, 1279)]
+    elif name == "dsa8_carry_scores":
+        groups = [(x, t, 0) for t in range(1, 8) for x in (0, 1, 511, 2047)]
+    elif name == "dsa8_carry_value":
+        groups = [(x, t, 0) for t in range(1, 8) for x in (0, 1, 255, 511)]
+    else:
+        groups = None
+    run(paged, name, arguments, 40, groups=groups)
+    changed = sum(not np.array_equal(arguments[p].raw, orig[p]) for p in orig)
+    writes = bool(re.search("append|knorm", name))
+    assert writes or changed, f"{name} (upper rows 4..7): produced no output"
+
+
 def check(name):
     flat, paged = CODE
     draft, body = "_carry_" in name, paged[name][3]
     rng = np.random.default_rng(zlib.crc32(name.encode()))
     tokens = int(re.match(r"dsa(\d+)", name)[1])
     tokens = 4096 if tokens == 2048 else tokens
-    pos, row, meta, ends, starts, live = plan(tokens, draft)
+    is_16c = name.startswith("dsa16c_")
+    is_8carry = name.startswith(("dsa8p_carry_", "dsa8_carry_"))
+    max_spans = 8 if (is_16c or name in ("dsa8_score", "dsa512_score_m")) else 4
+    pos, row, meta, ends, starts, live = plan(tokens, draft, max_spans=max_spans)
     pack = name == "dsa2048_wmma_pack_m"
     if pack:
         short_selection(paged)
@@ -398,8 +516,7 @@ def check(name):
         elif short in ("meta", "r_meta"):
             data = meta
         elif short in ("pack_meta", "w_pm"):
-            spans = meta[4:].reshape(4, 9)
-            data = np.concatenate([[live, meta[0]], spans[:, 4], spans[:, 0], np.zeros(6)]).astype("<i4")
+            data = _make_pack_meta(meta, live, max_spans)
         elif short == "need_mtp":
             data = np.ones(size, "<i4")
         elif short in ("buf_indices", "topk"):  # Selected positions, with empty and not yet valid candidates.
@@ -422,10 +539,23 @@ def check(name):
         return data.reshape(-1).view("u1")
 
     cache = set(re.findall(rf"buffer\.view (%\w+)\[[^\]]*\] : buffer -> {KV}", body))
-    u16_wide = name == "dsa256_score_m" and name not in flat
+    u16_wide = name in ("dsa256_score_m", "dsa512_score_m") and name not in flat
+    # Map new 8-slot kernels to their 4-slot flat equivalents for differential verification on rows 0..3.
+    flat_alias = (
+        "dsa128_score_m" if u16_wide else
+        {"dsa16c_proj_knorm": "dsa8_proj_knorm", "dsa16c_append": "dsa8_append"}.get(name) or (
+            name.replace("dsa16c_", "dsa8c_", 1) if is_16c else
+            name.replace("dsa8p_carry_", "dsa4_carry_", 1) if name.startswith("dsa8p_carry_") else
+            name.replace("dsa8_carry_", "dsa4_carry_", 1) if name.startswith("dsa8_carry_") else
+            name
+        )
+    )
+    score_coal = name in ("dsa8c_score", "dsa16c_score")
+    scores_mqa = name in ("dsa8c_scores", "dsa16c_scores")
+    val16_mqa = name == "dsa16c_value"
     results = []
     for code, side in ((flat, "flat"), (paged, "paged")):
-        kname = "dsa128_score_m" if (side == "flat" and u16_wide) else name
+        kname = flat_alias if side == "flat" else name
         arguments = {}
         for parameter, kind in code[kname][0]:
             if kind == "offset":
@@ -439,36 +569,104 @@ def check(name):
                 if parameter not in common:
                     common[parameter] = value(parameter)
                 arr = common[parameter].copy()
-                if side == "flat" and u16_wide:
-                    if parameter == "%scores":
-                        arr = np.zeros(128 * 1048576 * 4, "u1")
-                    else:
-                        arr = arr[:len(arr) // 2].copy()
+                if side == "flat":
+                    if u16_wide:
+                        if parameter == "%scores":
+                            arr = np.zeros(128 * 1048576 * 4, "u1")
+                        else:
+                            arr = arr[:len(arr) // (tokens // 128)].copy()
+                    elif name == "dsa8_score":
+                        if parameter.strip("%") in ("meta", "r_meta"):
+                            arr = meta[:40].view("u1").copy()
+                    elif is_16c:
+                        if parameter.strip("%") in ("pack_meta", "w_pm"):
+                            arr = _make_pack_meta(meta[:40], live, 4).view("u1")
+                        elif parameter.strip("%") in ("meta", "r_meta"):
+                            arr = meta[:40].view("u1").copy()
+                        elif parameter.strip("%") in ("gain", "bias"):
+                            pass
+                        elif parameter == "%buf_out" and val16_mqa:
+                            arr = np.zeros(8 * 64 * 16 * 256 * 4, "u1")
+                        else:
+                            arr = arr[:len(arr) // 2].copy()
+                    elif is_8carry:
+                        if parameter.strip("%") in ("meta", "r_meta"):
+                            arr = meta[:40].view("u1").copy()
+                        elif parameter.strip("%") not in ("need_mtp", "gain", "bias"):
+                            arr = arr[:len(arr) // 2].copy()
                 arguments[parameter] = Buffer(arr)
                 if pack and side == "paged" and parameter == "%topk":
                     arguments[parameter].readable = np.repeat(pos >= 2048, 2048 * 4)
         shared = [p for p in arguments if p in common]
-        fixed_groups = [(0, y, 0) for y in (0, 1, 17, 42, 79)] if u16_wide else None
+        if u16_wide:
+            fixed_groups = [(0, y, 0) for y in (0, 1, 17, 42, 79)]
+        elif name == "dsa8_score":
+            fixed_groups = [(0, y, z) for z in range(3) for y in (0, 1, 543, 544, 1023, 1279)]
+        elif score_coal:
+            ys = (0, 1, 67, 68, 127, 159)
+            fixed_groups = ([(0, y * 8 + k, z) for z in range(3) for y in ys for k in range(8)]
+                            if side == "flat" else [(0, y, z) for z in range(3) for y in ys])
+        elif scores_mqa:
+            gs = (0, 1, 127, 255, 511)
+            fixed_groups = ([(g * 4 + b, t, 0) for t in range(live) for g in gs for b in range(4)]
+                            if side == "flat" else [(g, t, 0) for t in range(live) for g in gs])
+        elif val16_mqa:
+            fixed_groups = ([(((s * 4 + k) * 2 + col) * 4 + b, t, 0)
+                             for t in (0, 3) for s in (0, 15) for col in (0, 1)
+                             for k in range(4) for b in range(4)]
+                            if side == "flat" else
+                            [(s * 2 + col, t, 0) for t in (0, 3) for s in (0, 15) for col in (0, 1)])
+        elif name == "dsa8_carry_score":
+            fixed_groups = [(0, y, z) for z in range(4) for y in (0, 1, 543, 544, 1279)]
+        elif name == "dsa8_carry_scores":
+            fixed_groups = [(x, t, 0) for t in range(4) for x in (0, 1, 511, 2047)]
+        elif name == "dsa8_carry_value":
+            fixed_groups = [(x, t, 0) for t in range(4) for x in (0, 1, 255, 511)]
+        else:
+            fixed_groups = None
         groups = run(code, kname, arguments, 60 if tokens < 128 else 10, groups=fixed_groups)
         results.append({p: arguments[p].raw for p in shared})
     for parameter in results[0]:
+        if parameter.strip("%") in ("pack_meta", "w_pm", "meta", "r_meta"):
+            continue
         if u16_wide and parameter == "%scores":
             f32 = results[0][parameter].view("<f4")
             u16_got = results[1][parameter].view("<u2")[:len(f32)]
-            # Compare only written elements (non-zero scores in f32) converted via exact f32_to_u16_key
             nz = f32 != 0
-            assert nz.any(), "dsa128_score_m produced no scores"
+            assert nz.any(), f"{name}: dsa128_score_m produced no scores"
             cl = np.clip(f32[nz], -65504.0, 65504.0) + np.float32(0.0)
             hb = cl.astype("<f2").view("<u2")
             want_u16 = np.where((hb & 0x8000) != 0, hb, hb ^ 0x7FFF).astype("<u2")
             assert np.array_equal(want_u16, u16_got[nz]), f"{name}: u16 scores differ from flat f32"
-        elif u16_wide:
+        elif score_coal and parameter == "%scores":
+            # Coalesced score uses 32-key tiles (writing -inf for causal tail k > pos[t] in the last tile)
+            # and reduces 32-element quarters (4 lanes) instead of 16-element eighths (8 lanes).
+            f32 = results[0][parameter].view("<f4").reshape(8, 1048576)
+            p32 = results[1][parameter].view("<f4").reshape(tokens, 1048576)[:8]
+            orig32 = common[parameter].view("<f4").reshape(tokens, 1048576)[:8]
+            for t in range(live):
+                p_lim = int(pos[t]) + 1
+                assert np.allclose(f32[t, :p_lim], p32[t, :p_lim], atol=1e-5, rtol=1e-5), (
+                    f"{name}: valid scores differ at tok {t}")
+                tail = p32[t, p_lim:]
+                assert np.all((tail == orig32[t, p_lim:]) | np.isneginf(tail)), (
+                    f"{name}: causal tail has bogus finite score at tok {t}")
+        elif val16_mqa and parameter == "%buf_out":
+            # Flat dsa8c_value has 64 splits; paged dsa16c_value merges 4 splits into 16 splits (same partial sums).
+            f_out = results[0][parameter].view("<f4").reshape(8, 64, 16, 256)
+            p_out = results[1][parameter].view("<f4").reshape(16, 16, 16, 256)[:8]
+            for t in (0, 3):
+                for s in (0, 15):
+                    want_v = f_out[t, s * 4:(s + 1) * 4, :, :].sum(axis=0)
+                    got_v = p_out[t, s, :, :]
+                    assert np.allclose(want_v, got_v, atol=1e-5, rtol=1e-5), f"{name}: partial mismatch at {(t, s)}"
+        elif u16_wide or is_16c or is_8carry:
             assert np.array_equal(results[0][parameter], results[1][parameter][:len(results[0][parameter])]), f"{name}: {parameter} differs"
         else:
             assert np.array_equal(results[0][parameter], results[1][parameter]), f"{name}: {parameter} differs"
     outputs = sum(not np.array_equal(results[1][p], common[p]) for p in results[1])
     # The whole pool must hold exactly what the flat rows hold.
-    want, changed = np.zeros_like(pool), 0
+    want = np.zeros_like(pool)
     for r, end in ends.items():
         used = end - shift
         for key, width in WIDTHS.items():
@@ -477,6 +675,9 @@ def check(name):
     assert np.array_equal(want, pool), f"{name}: the cache differs"
     writes = bool(re.search("append|knorm", name))
     assert writes or outputs, f"{name}: the fixture produced nothing"
+    # Exercise upper resident slots (rows 4..7) on all 8-slot & prefill score kernels!
+    if u16_wide or is_16c or is_8carry or name == "dsa8_score":
+        _upper_slot_check(paged, name)
     return name, groups
 
 
@@ -486,22 +687,22 @@ def geometry(folder):
     calls = re.findall(r"%before(\d) = scalar\.constant (\d+) : i64\n  %width\1 = scalar\.constant (\d+) : i64", text)
     assert [(int(b), int(w)) for _, b, w in calls] == [(GAPS[k], WIDTHS[k]) for k in WIDTHS]
     llm = (folder / "llm.loom").read_text()
-    # Follow the pool multipliers through to each launch. A set of constants
-    # cannot distinguish swapping K and V, or reading another layer's keys.
+    # Follow the pool multipliers through to each launch (including indented concurrent/serial blocks).
     offsets = {}
     layers = launches = 0
+    seen = {}
     for line in llm.splitlines():
         if line.startswith("command.def"):
             offsets.clear()
         elif "offset" not in line:
             continue
-        elif match := re.match(r"  (%\w+) = index\.constant (\d+) : offset$", line):
+        elif match := re.match(r"\s+(%\w+) = index\.constant (\d+) : offset$", line):
             offsets[match[1]] = int(match[2])
-        elif match := re.match(r"  (%\w+) = index\.scale %kv_pool, (%\w+)", line):
+        elif match := re.match(r"\s+(%\w+) = index\.scale %kv_pool, (%\w+)", line):
             offsets[match[1]] = POOL * offsets[match[2]]
-        elif match := re.match(r"  (%\w*store\d+o) = index\.add %private, (%\w+)", line):
+        elif match := re.match(r"\s+(%\w*store\d+o) = index\.add %private, (%\w+)", line):
             offsets[match[1]] = offsets["%private"] + offsets[match[2]]
-        elif match := re.match(r"  kernel\.launch @(dsa\w+)\(([^)]*)\) : \(([^)]*)\)", line):
+        elif match := re.match(r"\s+kernel\.launch @(dsa\w+)(?:\[[^\]]+\])?\(([^)]*)\) : (?:\[[^\]]+\])?\(([^)]*)\)", line):
             name, args, types = match.groups()
             if "_carry_" in name:
                 layer = 0
@@ -515,14 +716,24 @@ def geometry(folder):
             expected = [(680 * layer + GAPS[k]) * POOL for k in planes]
             assert actual == expected, (name, layer, planes, actual, expected)
             launches += 1
-    assert (layers, launches) == (9 * 8, 631), (layers, launches)
+            seen[name] = seen.get(name, 0) + 1
+    assert (layers, launches) == (10 * 8, 548), (layers, launches)
+    # Explicitly verify launch coverage of the 8-slot (v16c/p8) and 512-token prefill kernels.
+    for req_k, req_n in (
+        ("dsa512_score_m", 128), ("dsa2048_append_m", 16), ("dsa2048_wmma_pack_m", 16),
+        ("dsa16c_proj_knorm", 8), ("dsa16c_append", 8), ("dsa16c_score", 8),
+        ("dsa16c_scores", 8), ("dsa16c_value", 8),
+        ("dsa8p_carry_proj_knorm", 1), ("dsa8p_carry_append", 1),
+        ("dsa8_carry_score", 1), ("dsa8_carry_scores", 1), ("dsa8_carry_value", 1),
+    ):
+        assert seen.get(req_k) == req_n, (req_k, seen.get(req_k), req_n)
     return launches
 
 
-def records(context, pool, rows, pins, drafting):
+def records(context, pool, rows, pins, drafting, spans=8):
     """The geometry and allocations that storage.loom should return, after checking them as Loom does."""
     layer = 680 * pool
-    chunk, spans = 4096, 4
+    chunk = 4096
     slots = 2 * rows + pins if pins else rows
     tokens = -(-4 * chunk // 256) * 256
     state = 40042496
@@ -555,18 +766,25 @@ def storage(folder):
     if not tool:
         return "storage.loom not run (no loom-test)"
     text = [(folder / "storage.loom").read_text()]
-    # A 125 GiB host, one context, a context that ends inside a page, no drafter, and the kernels' limit.
-    shapes = [(CONTEXT, 342688 * 64, 4, 2, 7), (CONTEXT, CONTEXT, 4, 2, 7), (100001, 1 << 17, 3, 0, 7), (CONTEXT, CONTEXT, 4, 2, 0),
-              (CONTEXT, 1 << 25, 1, 1, 7)]
+    # 4-slot and 8-slot shapes: 125 GiB host, full context, partial page, no drafter, and kernel limit.
+    shapes = [
+        (CONTEXT, 342688 * 64, 8, 2, 7, 8),
+        (CONTEXT, CONTEXT, 8, 2, 7, 8),
+        (CONTEXT, 342688 * 64, 4, 2, 7, 4),
+        (100001, 1 << 17, 6, 0, 7, 8),
+        (CONTEXT, CONTEXT, 8, 2, 0, 8),
+        (CONTEXT, 1 << 25, 1, 1, 7, 4),
+    ]
     for n, shape in enumerate(shapes):
-        geometry, sizes, maps = records(*shape)
-        want = [("geometry", len(geometry), i, w) for i, w in enumerate(geometry)]
+        ctx, pool_sz, rows, pins, drafting, spans = shape
+        geom, sizes, maps = records(ctx, pool_sz, rows, pins, drafting, spans=spans)
+        want = [("geometry", len(geom), i, w) for i, w in enumerate(geom)]
         want += [("allocations", 33, 3 * i, w) for i, w in sizes.items()]
-        want += [("origins", 5 * shape[2], 5 * r + 4, w) for r, w in enumerate(maps)]
-        if shape[4]:
-            want += [("draft", 5 * shape[2], 5 * r + 4, w) for r, w in enumerate(maps)]
+        want += [("origins", 5 * rows, 5 * r + 4, w) for r, w in enumerate(maps)]
+        if drafting:
+            want += [("draft", 5 * rows, 5 * r + 4, w) for r, w in enumerate(maps)]
         types = ", ".join(["i64"] * len(want))
-        values = (4096, 4, *shape)
+        values = (4096, spans, ctx, pool_sz, rows, pins, drafting)
         lines = [f"func.def public @run{n}() -> ({types}) {{", "  %o = index.constant 0 : offset"]
         lines += [f"  %a{i} = scalar.constant {v} : i64" for i, v in enumerate(values)]
         lines.append(f"  %allocations, %views, %origins, %draft, %geometry = func.call @llm_storage({', '.join(f'%a{i}' for i in range(7))}) : "
@@ -606,7 +824,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     old, new = source(args.baseline), args.source.read_text()
     names = args.kernel or [n for n, f in functions(new).items() if re.search(KV, f[3]) and f[3].startswith("kernel")]
-    assert args.kernel or len(names) == 50, f"{len(names)} kernels use the cache"
+    assert args.kernel or len(names) == 61, f"{len(names)} kernels use the cache"
     whole = args.source.name == "llm.loom" and not args.kernel
     notes = [f"{geometry(args.source.parent)} launches match storage.loom", storage(args.source.parent)] if whole else []
     failed = 0

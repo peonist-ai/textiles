@@ -10,7 +10,7 @@ kernel.def export("dflash_packet_tap") @dflash_packet_tap() {
 } launch(%input: buffer, %staged: buffer, %tap: index, %pack: buffer) {
   %o = index.constant 0 : offset
   %x = buffer.view %input[%o] : buffer -> view<8x12x256xf32>
-  %y = buffer.view %staged[%o] : buffer -> view<8x5x12x256xbf16>
+  %y = buffer.view %staged[%o] : buffer -> view<8x5x12x256xf16>
   %p = buffer.view %pack[%o] : buffer -> view<16xi32>
   %row = kernel.workgroup.id<y> : index
   %seg = kernel.workgroup.id<x> : index
@@ -19,32 +19,18 @@ kernel.def export("dflash_packet_tap") @dflash_packet_tap() {
   %r = index.cast %row : index to i32
   %n = view.load %p[0] : view<16xi32> -> i32
   %live = scalar.cmpi ult, %r, %n : i32
-  scf.if %live {
+  %item = scf.if %live -> (f16) {
     %v = view.load %x[%row, %seg, %d] : view<8x12x256xf32> -> f32
-    %h = scalar.fptrunc %v : f32 to bf16
-    view.store %h, %y[%row, %safe, %seg, %d] : bf16, view<8x5x12x256xbf16>
+    %b = scalar.fptrunc %v : f32 to bf16
+    %f = scalar.extf %b : bf16 to f32
+    %h = scalar.fptrunc %f : f32 to f16
+    scf.yield %h : f16
+  } else {
+    %z = scalar.constant 0.0 : f32
+    %h = scalar.fptrunc %z : f32 to f16
+    scf.yield %h : f16
   }
-  kernel.return
-}
-kernel.def export("context_pack") @context_pack() {
-  %groups = index.constant 60 : index
-  %threads = index.constant 256 : index
-  %rows = index.constant 8 : index
-  %one = index.constant 1 : index
-  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%taps: buffer, %out: buffer) {
-  %o = index.constant 0 : offset
-  %x = buffer.view %taps[%o] : buffer -> view<8x15360xbf16>
-  %y = buffer.view %out[%o] : buffer -> view<8x15360xf16>
-  %row = kernel.workgroup.id<y> : index
-  %block = kernel.workgroup.id<x> : index
-  %lane = kernel.workitem.id<x> : index
-  %n = index.constant 256 : index
-  %d = index.madd %block, %n, %lane : index
-  %a = view.load %x[%row, %d] : view<8x15360xbf16> -> bf16
-  %b = scalar.extf %a : bf16 to f32
-  %c = scalar.fptrunc %b : f32 to f16
-  view.store %c, %y[%row, %d] : f16, view<8x15360xf16>
+  view.store %item, %y[%row, %safe, %seg, %d] : f16, view<8x5x12x256xf16>
   kernel.return
 }
 
@@ -53,13 +39,13 @@ kernel.def export("dflash_commit_map") @dflash_commit_map() {
   %freqs = index.constant 64 : index
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%freqs, %one, %one) : index
-} launch(%meta: buffer, %pack: buffer, %committed: buffer, %frequencies: buffer, %position: buffer, %angles: buffer) {
+} launch(%meta: buffer, %pack: buffer, %committed: buffer, %frequencies: buffer, %position: buffer, %angles: buffer, %active_out: buffer) {
   %z = index.constant 0 : offset
   %start_rec = index.constant 16 : offset
   %mh = buffer.view %meta[%z] : buffer -> view<4xi32>
-  %mr = buffer.view %meta[%start_rec] : buffer -> view<4x9xi32>
+  %mr = buffer.view %meta[%start_rec] : buffer -> view<8x9xi32>
   %ch = buffer.view %committed[%z] : buffer -> view<4xi32>
-  %cr = buffer.view %committed[%start_rec] : buffer -> view<4x9xi32>
+  %cr = buffer.view %committed[%start_rec] : buffer -> view<8x9xi32>
   %p = buffer.view %pack[%z] : buffer -> view<16xi32>
   %inv_freq = buffer.view %frequencies[%z] : buffer -> view<64xf32>
   %out = buffer.view %position[%z] : buffer -> view<8xi32>
@@ -77,7 +63,7 @@ kernel.def export("dflash_commit_map") @dflash_commit_map() {
   %eligible = scalar.andi %single, %single_commit : i1
   %cursor = view.load %p[2] : view<16xi32> -> i32
   %live = view.load %p[6] : view<16xi32> -> i32
-  %done = view.load %cr[0, 0] : view<4x9xi32> -> i32
+  %done = view.load %cr[0, 0] : view<8x9xi32> -> i32
   %n = scalar.minsi %live, %done : i32
   %row32 = index.cast %row : index to i32
   %offset = scalar.subi %row32, %cursor : i32
@@ -85,12 +71,19 @@ kernel.def export("dflash_commit_map") @dflash_commit_map() {
   %any = scalar.cmpi sgt, %n, %zero : i32
   %bound = scalar.andi %valid, %any : i1
   %write = scalar.andi %eligible, %bound : i1
-  %base = view.load %mr[0, 1] : view<4x9xi32> -> i32
+  %base = view.load %mr[0, 1] : view<8x9xi32> -> i32
   %absolute = scalar.addi %base, %offset : i32
   %pos = scf.select %write, %absolute, %nil : i32
+  %act = buffer.view %active_out[%z] : buffer -> view<1xi32>
   %leader = index.cmp eq, %frequency, %zero_i : index
   scf.if %leader {
     view.store %pos, %out[%row] : i32, view<8xi32>
+    %first_wg = index.cmp eq, %row, %zero_i : index
+    scf.if %first_wg {
+      %has_work = scalar.andi %eligible, %any : i1
+      %flag = scf.select %has_work, %one, %zero : i32
+      view.store %flag, %act[0] : i32, view<1xi32>
+    }
   }
   %float_pos = scalar.sitofp %pos : i32 to f32
   %inv = view.load %inv_freq[%frequency] : view<64xf32> -> f32
@@ -111,12 +104,21 @@ kernel.def export("dflash_commit_map") @dflash_commit_map() {
   kernel.return
 }
 
-kernel.def export("context_norm") @context_norm() {
+kernel.def export("context_norm") @context_norm(%active: buffer) {
   %blocks = index.constant 1 : index
-  %threads = index.constant 256 : index
   %rows = index.constant 8 : index
+  %threads = index.constant 256 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%blocks, %rows, %one) workgroup_size(%threads, %one, %one) : index
+  %route_off = index.constant 0 : offset
+  %route_view = buffer.view %active[%route_off] : buffer -> view<1xi32>
+  %route_flag = view.load %route_view[0] : view<1xi32> -> i32
+  %route_zero = scalar.constant 0 : i32
+  %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
+  %route_groups = scalar.constant 1 : i32
+  %route_n = scf.select %route_on, %route_groups, %route_zero : i32
+  %route_safe = scalar.assume %route_n [range(%route_n, 0, 1)] : i32
+  %route_x = index.cast %route_safe : i32 to index
+  kernel.launch.config workgroups(%route_x, %rows, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%residual: buffer, %norm: buffer, %out: buffer) {
   %o = index.constant 0 : offset
   %j = kernel.workitem.id<x> : index
@@ -156,11 +158,20 @@ kernel.def export("context_norm") @context_norm() {
   kernel.return
 }
 
-kernel.def export("context_fc") @context_fc() {
+kernel.def export("context_fc") @context_fc(%active: buffer) {
   %groups = index.constant 96 : index
   %threads = index.constant 256 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+  %route_off = index.constant 0 : offset
+  %route_view = buffer.view %active[%route_off] : buffer -> view<1xi32>
+  %route_flag = view.load %route_view[0] : view<1xi32> -> i32
+  %route_zero = scalar.constant 0 : i32
+  %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
+  %route_groups = scalar.constant 96 : i32
+  %route_n = scf.select %route_on, %route_groups, %route_zero : i32
+  %route_safe = scalar.assume %route_n [range(%route_n, 0, 96)] : i32
+  %route_x = index.cast %route_safe : i32 to index
+  kernel.launch.config workgroups(%route_x, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%weight: buffer, %scale: buffer, %query: buffer, %output: buffer) {
   %offset = index.constant 0 : offset
   %group = kernel.workgroup.id<x> : index
@@ -298,11 +309,20 @@ kernel.def export("context_fc") @context_fc() {
   }
   kernel.return
 }
-kernel.def export("context_kv") @context_kv() {
+kernel.def export("context_kv") @context_kv(%active: buffer) {
   %groups = index.constant 40 : index
   %threads = index.constant 128 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+  %route_off = index.constant 0 : offset
+  %route_view = buffer.view %active[%route_off] : buffer -> view<1xi32>
+  %route_flag = view.load %route_view[0] : view<1xi32> -> i32
+  %route_zero = scalar.constant 0 : i32
+  %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
+  %route_groups = scalar.constant 40 : i32
+  %route_n = scf.select %route_on, %route_groups, %route_zero : i32
+  %route_safe = scalar.assume %route_n [range(%route_n, 0, 40)] : i32
+  %route_x = index.cast %route_safe : i32 to index
+  kernel.launch.config workgroups(%route_x, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%weight: buffer, %scale: buffer, %query: buffer, %output: buffer) {
   %offset = index.constant 0 : offset
   %group = kernel.workgroup.id<x> : index
@@ -397,12 +417,21 @@ kernel.def export("context_kv") @context_kv() {
   view.store %result3, %y[%out_slot3, %row] : f32, view<8x2560xf32>
   kernel.return
 }
-kernel.def export("context_scatter") @context_scatter() {
+kernel.def export("context_scatter") @context_scatter(%active: buffer) {
   %heads = index.constant 20 : index
-  %threads = index.constant 128 : index
   %rows = index.constant 8 : index
+  %threads = index.constant 128 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%heads, %rows, %one) workgroup_size(%threads, %one, %one) : index
+  %route_off = index.constant 0 : offset
+  %route_view = buffer.view %active[%route_off] : buffer -> view<1xi32>
+  %route_flag = view.load %route_view[0] : view<1xi32> -> i32
+  %route_zero = scalar.constant 0 : i32
+  %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
+  %route_groups = scalar.constant 20 : i32
+  %route_n = scf.select %route_on, %route_groups, %route_zero : i32
+  %route_safe = scalar.assume %route_n [range(%route_n, 0, 20)] : i32
+  %route_x = index.cast %route_safe : i32 to index
+  kernel.launch.config workgroups(%route_x, %rows, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%values: buffer, %norm: buffer, %angles: buffer, %metadata: buffer, %ring: buffer, %request: buffer) {
   %o = index.constant 0 : offset
   %x = buffer.view %values[%o] : buffer -> view<8x20x128xf32>
@@ -410,12 +439,12 @@ kernel.def export("context_scatter") @context_scatter() {
   %phase = buffer.view %angles[%o] : buffer -> view<8x2x64xf32>
   %m = buffer.view %metadata[%o] : buffer -> view<8xi32>
   %record_at = index.constant 16 : offset
-  %records = buffer.view %request[%record_at] : buffer -> view<4x9xi32>
-  %request_slot = view.load %records[0, 3] : view<4x9xi32> -> i32
-  %request_bound = scalar.assume %request_slot [range(%request_slot, 0, 3)] : i32
+  %records = buffer.view %request[%record_at] : buffer -> view<8x9xi32>
+  %request_slot = view.load %records[0, 3] : view<8x9xi32> -> i32
+  %request_bound = scalar.assume %request_slot [range(%request_slot, 0, 7)] : i32
   %active_request = index.cast %request_bound : i32 to index
   %ring_at = index.constant 51036416 : offset
-  %y = buffer.view %ring[%ring_at] : buffer -> view<4x5x2048x4x128xbf16>
+  %y = buffer.view %ring[%ring_at] : buffer -> view<8x5x2048x4x128xbf16>
   %row = kernel.workgroup.id<y> : index
   %head = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
@@ -473,7 +502,7 @@ kernel.def export("context_scatter") @context_scatter() {
     } else {
       scf.yield %fixed : bf16
     }
-    view.store %stored, %y[%active_request, %layer, %slot, %stream, %lane] : bf16, view<4x5x2048x4x128xbf16>
+    view.store %stored, %y[%active_request, %layer, %slot, %stream, %lane] : bf16, view<8x5x2048x4x128xbf16>
   }
   kernel.return
 }

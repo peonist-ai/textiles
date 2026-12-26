@@ -8,8 +8,6 @@
   %dc_sk = command.parameter %weights, "dflash.context.sk" : view<245760xi8>
   %dc_kn = command.parameter %weights, "dflash.context.kn" : view<2560xi8>
   %dc_freq = command.parameter %weights, "dflash.context.freq" : view<256xi8>
-  %dg_embedding_bytes = index.constant 98304 : offset
-  %dg_embedding = buffer.alloca<global> align(256) %dg_embedding_bytes : buffer
   %dg_pos_bytes = index.constant 4096 : offset
   %dg_pos = buffer.alloca<global> align(256) %dg_pos_bytes : buffer
   %dg_full_norm = command.parameter %weights, "dflash.graph.full_norm" : view<12288xi8>
@@ -32,8 +30,10 @@
   %dg_conv = buffer.alloca<global> align(256) %dg_conv_bytes : buffer
   %dg_query_bytes = index.constant 65536 : offset
   %dg_query = buffer.alloca<global> align(256) %dg_query_bytes : buffer
-  %dg_attended_bytes = index.constant 65536 : offset
-  %dg_attended = buffer.alloca<global> align(256) %dg_attended_bytes : buffer
+  %dg_self_kv_bytes = index.constant 8192 : offset
+  %dg_self_kv = buffer.alloca<global> align(256) %dg_self_kv_bytes : buffer
+  %dg_attn_part_bytes = index.constant 532480 : offset
+  %dg_attn_part = buffer.alloca<global> align(256) %dg_attn_part_bytes : buffer
   %dg_att_half_bytes = index.constant 32768 : offset
   %dg_att_half = buffer.alloca<global> align(256) %dg_att_half_bytes : buffer
   %dg_active_bytes = index.constant 98304 : offset
@@ -80,18 +80,21 @@
   %dg_route = buffer.alloca<global> align(256) %dg_route_bytes : buffer
   kernel.launch @dflash_draft_metadata(%metadata, %tokens, %dg_geometry, %dg_sel_meta, %dg_route) : (buffer, buffer, buffer, buffer, buffer)
   kernel.launch @draft_limit_history(%draft_prior, %metadata, %dg_geometry, %dg_route) : (buffer, buffer, buffer, buffer)
-  kernel.launch @dflash_read_live_embedding[%dg_route](%w0, %dg_sel_meta, %dg_embedding) : [buffer](view<1610612736xi8>, buffer, buffer)
+  kernel.launch @dflash_read_live_embedding[%dg_route](%w0, %dg_sel_meta, %dg_state) : [buffer](view<1610612736xi8>, buffer, buffer)
   kernel.launch @dflash_live_phases[%dg_route](%dg_sel_meta, %dc_freq, %dg_pos) : [buffer](buffer, view<256xi8>, buffer)
-  kernel.launch @graph_seed[%dg_route](%dg_embedding, %dg_state) : [buffer](buffer, buffer)
+  kernel.launch @graph_rms[%dg_route](%dg_state, %dg_inorm0, %dg_normalized) : [buffer](buffer, view<12288xi8>, buffer)
 // @dflash layer_forward
-  kernel.launch @graph_finish[%dg_route](%dg_state, %dg_full_norm, %dg_hidden) : [buffer](buffer, view<12288xi8>, buffer)
-  kernel.launch @graph_vocab_basis[%dg_route](%dg_hidden, %dg_vocab_basis, %dg_head_query) : [buffer](buffer, view<3145728xi8>, buffer)
-  kernel.launch @project_sample[%dg_route](%dg_head_sample_weight, %dg_head_sample_scale, %dg_head_query, %dg_head_scores) : [buffer](view<524288xi8>, view<32768xi8>, buffer, buffer)
-  kernel.launch @sample_cutoff[%dg_route](%dg_head_scores, %dg_head_threshold, %dg_head_counts) : [buffer](buffer, buffer, buffer)
-  kernel.launch @compact_projection[%dg_route](%dg_head_weights, %dg_head_scale, %dg_head_query, %dg_head_threshold, %dg_head_counts, %dg_head_ids, %dg_head_values) : [buffer](view<33554432xi8>, view<2097152xi8>, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @certified_rank[%dg_route](%dg_head_counts, %dg_head_ids, %dg_head_values, %dg_head_out, %dg_head_status) : [buffer](buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @draft_rerank_7x256[%dg_route](%dg_hidden, %w1111, %dg_head_out, %dg_head_reranked) : [buffer](buffer, view<554708992xi8>, buffer, buffer)
-  kernel.launch @graph_select_project[%dg_route](%dg_hidden, %dg_sel_weights, %dg_sel_q) : [buffer](buffer, view<3145728xi8>, buffer)
-  kernel.launch @graph_top32[%dg_route](%dg_head_out, %dg_head_reranked, %dg_sel_ids, %dg_sel_scores) : [buffer](buffer, buffer, buffer, buffer)
+  command.concurrent {
+    command.serial {
+      kernel.launch @graph_vocab_basis[%dg_route](%dg_hidden, %dg_vocab_basis, %dg_head_query) : [buffer](buffer, view<3145728xi8>, buffer)
+      kernel.launch @project_sample[%dg_route](%dg_head_sample_weight, %dg_head_sample_scale, %dg_head_query, %dg_head_scores) : [buffer](view<524288xi8>, view<32768xi8>, buffer, buffer)
+      kernel.launch @sample_cutoff[%dg_route](%dg_head_scores, %dg_head_threshold, %dg_head_counts) : [buffer](buffer, buffer, buffer)
+      kernel.launch @compact_projection[%dg_route](%dg_head_weights, %dg_head_scale, %dg_head_query, %dg_head_threshold, %dg_head_counts, %dg_head_ids, %dg_head_values) : [buffer](view<33554432xi8>, view<2097152xi8>, buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @certified_rank[%dg_route](%dg_head_counts, %dg_head_ids, %dg_head_values, %dg_head_out, %dg_head_status) : [buffer](buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @draft_rerank_7x256[%dg_route](%dg_hidden, %w1111, %dg_head_out, %dg_head_reranked) : [buffer](buffer, view<521162752xi8>, buffer, buffer)
+      kernel.launch @graph_top32[%dg_route](%dg_head_out, %dg_head_reranked, %dg_sel_ids, %dg_sel_scores) : [buffer](buffer, buffer, buffer, buffer)
+    }
+    kernel.launch @graph_select_project[%dg_route](%dg_hidden, %dg_sel_weights, %dg_sel_q) : [buffer](buffer, view<3145728xi8>, buffer)
+  }
   kernel.launch @graph_codebook_sample[%dg_route](%dg_sel_ids, %dg_sel_scores, %dg_sel_q, %dg_sel_pred, %dg_sel_succ, %dg_sel_meta, %dg_sel_out, %dg_confidence) : [buffer](buffer, buffer, buffer, view<134217728xi8>, view<134217728xi8>, buffer, buffer, buffer)
   kernel.launch @dflash_offer_drafts[%dg_route](%metadata, %tokens, %dg_sel_out, %dg_head_status, %dg_confidence) : [buffer](buffer, buffer, buffer, buffer, buffer)

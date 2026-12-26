@@ -27,10 +27,14 @@ def check_graph(src):
         assert calls, f"{path}: missing prefill indexer"
         width = int(calls[0][0])
         widths.add(width)
-        assert width in (128, 256), f"{path}: still scoring {width} tokens per slice"
+        assert width in (128, 256, 512), f"{path}: unexpected slice width {width}"
         assert len(calls) == 8 * 2 * (4096 // width)
         scratch = prefix + "dsa_sc"
-        assert sizes[scratch+"b"] in (width * 1048576 * 2, width * 1048576 * 4)
+        valid_scratch = (
+            (width * 524288 * 2, width * 1048576 * 2) if width == 512
+            else (width * 1048576 * 2, width * 1048576 * 4)
+        )
+        assert sizes[scratch + "b"] in valid_scratch, (path, width, sizes[scratch + "b"])
         for i in range(0, len(calls), 2):
             (n, op, score), (m, select, top) = calls[i:i+2]
             assert int(n) == int(m) == width and (op, select) == ("score_m", "select_k")
@@ -47,7 +51,7 @@ def check_graph(src):
     return width
 
 
-def module(src, tag, tmp, inputs, arena, capacity, bench):
+def module(src, tag, tmp, inputs, arena, capacity, bench, batch, emit_pool_decl=True):
     import numpy as np
 
     width = int(re.search(r"kernel.launch @dsa(\d+)_score_m", src)[1])
@@ -55,7 +59,7 @@ def module(src, tag, tmp, inputs, arena, capacity, bench):
     origins = re.findall(r"^func.def inline @recurrent_base\(.*?^}", src, re.M | re.S)
     paged = re.findall(r"^func.def inline @kv_(?:map|row)\(.*?^}", src, re.M | re.S)
     lines.extend(origins + paged)
-    if paged:
+    if paged and emit_pool_decl:
         lines += re.findall(r"^config.decl @llm.pool .*$", src, re.M)
     for op in ("score_m", "select_k"):
         start = src.index(f'kernel.def export("dsa{width}_{op}")')
@@ -89,13 +93,14 @@ def module(src, tag, tmp, inputs, arena, capacity, bench):
         sig = ", ".join(types[s] for s in names)
         lines.append(f"  kernel.launch @dsa{width}_{op}({args}) : ({sig})")
 
-    table = np.zeros((4, 5), dtype="<i8")
+    n_rows = max(4, len(arena))
+    table = np.zeros((n_rows, 5), dtype="<i8")
     if paged:
         # Scatter each row's pages over the pool. Key scales follow K, V, keys and the K and V scales.
         rows, count = len(arena), capacity // 64
-        table[:, 4] = 160 + np.arange(4)*65536
+        table[:, 4] = n_rows * 40 + np.arange(n_rows) * 65536
         pages = np.random.default_rng(5).permutation(rows*count).reshape(rows, count)
-        maps = np.zeros((4, 16384), dtype="<i4")
+        maps = np.zeros((n_rows, 16384), dtype="<i4")
         maps[:rows, :count] = pages
         pool = np.zeros(rows*capacity*168, dtype="u1")
         for first, size in ((0, 128), (128, 8)):
@@ -107,10 +112,10 @@ def module(src, tag, tmp, inputs, arena, capacity, bench):
     else:
         tensor("arena", arena)
         if origins:
-            table[:, 1] = 8704 + np.arange(4)*capacity*136
+            table[:, 1] = 8704 + np.arange(n_rows)*capacity*136
             tensor("origins", table)
     tensor("scores", width * capacity)
-    for first in range(0, 256, width):
+    for first in range(0, batch, width):
         for key, data in inputs.items():
             tensor(f"{key}{first}", data[first:first+width])
         pos, row, q, w, out = [f"{s}{first}" for s in ("pos", "row", "q", "w", "out")]
@@ -124,72 +129,121 @@ def module(src, tag, tmp, inputs, arena, capacity, bench):
     if bench:
         lines.append(f"check.benchmark<@{tag}_case> @{tag}_lat {{}}")
     text = "\n".join(lines).replace("@recurrent_base", f"@{tag}_base")
-    return re.sub(r"@kv_(map|row)\b", rf"@{tag}_kv_\1", text) + "\n"
+    text = re.sub(r"@kv_(map|row)\b", rf"@{tag}_kv_\1", text)
+    text = re.sub(r"@(dsa\d+_f32_to_(?:sort|u16)_key)\b", rf"@{tag}_\1", text)
+    text = text.replace(f'export("dsa{width}_score_m") @dsa{width}_score_m',
+                        f'export("{tag}_dsa{width}_score_m") @{tag}_dsa{width}_score_m')
+    text = text.replace(f'export("dsa{width}_select_k") @dsa{width}_select_k',
+                        f'export("{tag}_dsa{width}_select_k") @{tag}_dsa{width}_select_k')
+    text = text.replace(f"@dsa{width}_score_m(", f"@{tag}_dsa{width}_score_m(")
+    text = text.replace(f"@dsa{width}_select_k(", f"@{tag}_dsa{width}_select_k(")
+    return text + "\n"
 
 
 def native(args, src, width, tmp):
     import numpy as np
 
     old = args.baseline.read_text()
-    assert "kernel.launch @dsa64_score_m(" in old
+    base_m = re.search(r"kernel\.launch @dsa(\d+)_score_m\(", old)
+    assert base_m and int(base_m[1]) in (64, 128, 256), "baseline must use dsa{64,128,256}_score_m"
+    base_width = int(base_m[1])
+    batch = max(256, width)
     rng = np.random.default_rng(71)
-    for context in [None, *args.contexts]:
+    # Run mixed lower lanes (0..3), upper slots (4..7, pos >= 2048), and requested context lengths.
+    cases = [("mixed lanes", None), ("upper slots 4..7", "upper"), *((str(c), c) for c in args.contexts)]
+    for label, context in cases:
         # Leave room for the last vector load and the odd 64-key stride.
-        capacity = min(((context or 8192) + 127) // 64 * 64, 1048576)
-        pos = np.arange(256, dtype="<i4") + (context or 4096) - 256
+        ctx_len = context if isinstance(context, int) else 8192
+        capacity = min((ctx_len + 127) // 64 * 64, 1048576)
+        pos = np.arange(batch, dtype="<i4") + (context if isinstance(context, int) else 4096) - batch
         row = np.zeros_like(pos)
-        q = rng.normal(size=(256, 4, 128)).astype("<f2")
-        w = rng.normal(size=(256, 4)).astype("<f4")
+        q = rng.normal(size=(batch, 4, 128)).astype("<f2")
+        w = rng.normal(size=(batch, 4)).astype("<f4")
         if context is None:
-            row[:] = (np.arange(256)//43) % 4
-            pos[::64] = [0, 2047, 2048, 8191]
+            row[:] = (np.arange(batch)//43) % 4
+            pos[::64] = [0, 2047, 2048, 8191] * (batch // 256)
             row[-7:] = pos[-7:] = -1
             q[5::23] = 0  # tied scores
-        inputs = dict(pos=pos, row=row, q=q, w=w)
-        arena = np.empty((int(row.max())+1, capacity*136), dtype="u1")
-        for lane in arena:
+        elif context == "upper":
+            # Exercise upper resident slots 4..7 at pos >= 2048 (plus cutoff boundaries & idle slots).
+            row[:] = 4 + ((np.arange(batch)//43) % 4)
+            pos[:] = 2048 + (np.arange(batch, dtype="<i4") * 11) % (capacity - 2048)
+            pos[::64] = [0, 2047, 2048, 8191] * (batch // 256)
+            row[-7:] = pos[-7:] = -1
+            q[5::23] = 0
+        inputs_b = dict(pos=pos, row=row, q=q, w=w)
+        n_lanes = int(row.max()) + 1
+        arena_b = np.empty((n_lanes, capacity*136), dtype="u1")
+        for lane in arena_b:
             lane[:capacity*128] = rng.integers(0, 256, capacity*128, dtype="u1")
             lane[capacity*128:].view("<f2")[:] = rng.uniform(.001, .01, capacity*4)
-        for bench in ([False, True] if context and args.bench else [False]):
+        # If baseline is a 4-row graph, map upper rows 4..7 onto baseline rows 0..3 with identical KV data.
+        if context == "upper":
+            row_a = np.where(row >= 4, row - 4, row)
+            inputs_a = dict(pos=pos, row=row_a, q=q, w=w)
+            arena_a = arena_b[4:8].copy()
+        else:
+            inputs_a, arena_a = inputs_b, arena_b
+        old_paged = bool(re.search(r"^func\.def inline @kv_(?:map|row)\(", old, re.M))
+        for bench in ([False, True] if isinstance(context, int) and args.bench else [False]):
             tool = "loom-benchmark" if bench else "loom-test"
-            cmd = [Path(os.getenv("LOOM_BIN", "")) / tool, "-", f"--device={args.device}",
-                   "--target=amdgpu:gfx1151", f"--file-output-root={tmp}", f"--config=llm.pool={len(arena)*capacity}"]
-            if bench:
-                cmd += ["--compare=@a_lat,@b_lat", "--measure=dispatch_complete",
-                        "--interleave=ABABA", "--repetitions=5", "--batch-size=4",
-                        "--warmup-iterations=3", "--min-time-ms=70", "--input-ring-count=1",
-                        "--output-format=jsonl"]
-            ir = "".join(module(s, tag, tmp, inputs, arena, capacity, bench)
-                         for tag, s in (("a", old), ("b", src)))
-            run = subprocess.run(cmd, input=ir, text=True, stdout=subprocess.PIPE)
-            if run.returncode:
-                raise RuntimeError(run.stdout[-1800:])
-            if bench:
-                samples = {"A": [], "B": []}
-                for event in map(json.loads, run.stdout.splitlines()):
-                    if event.get("row") == "benchmark.repetition":
-                        ns = event["benchmark_result"]["measurement"]["operation_timing_ns"]["p50"]
-                        samples[event["schedule_token"]].append(ns / 1000)
-                print(context, "median us / 256 queries",
-                      {k: round(statistics.median(v), 2) for k, v in samples.items()})
-                continue
-            assert json.loads(run.stdout)["sample_count"] == 2
+            pool_cfg = max(len(arena_a), len(arena_b)) * capacity
+            if context == "upper":
+                # Baseline uses 4 lanes while candidate uses 8 lanes; run separately so each uses its own llm.pool.
+                def run_one(s, tag, inp, ar):
+                    cmd1 = [Path(os.getenv("LOOM_BIN", "")) / tool, "-", f"--device={args.device}",
+                            "--target=amdgpu:gfx1151", f"--file-output-root={tmp}",
+                            f"--config=llm.pool={len(ar)*capacity}"]
+                    ir1 = module(s, tag, tmp, inp, ar, capacity, bench, batch, emit_pool_decl=True)
+                    r1 = subprocess.run(cmd1, input=ir1, text=True, stdout=subprocess.PIPE)
+                    if r1.returncode:
+                        raise RuntimeError(r1.stdout[-1800:])
+                    assert json.loads(r1.stdout)["sample_count"] == 1
+                run_one(old, "a", inputs_a, arena_a)
+                run_one(src, "b", inputs_b, arena_b)
+            else:
+                cmd = [Path(os.getenv("LOOM_BIN", "")) / tool, "-", f"--device={args.device}",
+                       "--target=amdgpu:gfx1151", f"--file-output-root={tmp}", f"--config=llm.pool={pool_cfg}"]
+                if bench:
+                    cmd += ["--compare=@a_lat,@b_lat", "--measure=dispatch_complete",
+                            "--interleave=ABABA", "--repetitions=5", "--batch-size=4",
+                            "--warmup-iterations=3", "--min-time-ms=70", "--input-ring-count=1",
+                            "--output-format=jsonl"]
+                ir = (module(old, "a", tmp, inputs_a, arena_a, capacity, bench, batch, emit_pool_decl=True) +
+                      module(src, "b", tmp, inputs_b, arena_b, capacity, bench, batch, emit_pool_decl=not old_paged))
+                run = subprocess.run(cmd, input=ir, text=True, stdout=subprocess.PIPE)
+                if run.returncode:
+                    raise RuntimeError(run.stdout[-1800:])
+                if bench:
+                    samples = {"A": [], "B": []}
+                    for event in map(json.loads, run.stdout.splitlines()):
+                        if event.get("row") == "benchmark.repetition":
+                            ns = event["benchmark_result"]["measurement"]["operation_timing_ns"]["p50"]
+                            samples[event["schedule_token"]].append(ns / 1000)
+                    print(label, f"median us / {batch} queries",
+                          {k: round(statistics.median(v), 2) for k, v in samples.items()})
+                    continue
+                assert json.loads(run.stdout)["sample_count"] == 2
 
             def selected(tag, size):
                 return np.concatenate([np.load(tmp / f"{tag}_out{i}.npy")
-                                       for i in range(0, 256, size)]).reshape(256, 2048)
+                                       for i in range(0, batch, size)]).reshape(batch, 2048)
 
             ids = selected("b", width)
+            ref = selected("a", base_width)
             # The packer generates identity IDs below the cutoff. The paged-KV
             # differential test runs that consumer with unreadable top-k rows.
             short = pos < 2048
             np.testing.assert_array_equal(ids[short], -2)
             keys = np.arange(2048)
             ids[short] = np.where(keys <= pos[short, None], keys, -1)
-            np.testing.assert_array_equal(ids, selected("a", 64))
+            if base_width >= 128:
+                np.testing.assert_array_equal(ref[short], -2)
+                ref[short] = np.where(keys <= pos[short, None], keys, -1)
+            np.testing.assert_array_equal(ids, ref)
             assert np.all(np.sum(ids >= 0, axis=1) == np.minimum(pos+1, 2048))
             assert np.all(ids <= pos[:, None])
-            print(context or "mixed lanes", "all selected IDs match")
+            print(label, f"all {batch}x2048 selected IDs match")
 
 
 if __name__ == "__main__":

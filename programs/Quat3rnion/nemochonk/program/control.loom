@@ -2696,10 +2696,14 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   %mx_c2 = scalar.constant 2 : i32
   %mx_c4 = scalar.constant 4 : i32
   %mx_c8 = scalar.constant 8 : i32
+  %mx_c16 = scalar.constant 16 : i32
   %mx_i2 = index.constant 2 : index
+  %mx_i4 = index.constant 4 : index
   %mx_is2 = index.cmp eq, %spans, %mx_i2 : index
+  %mx_gt4 = index.cmp ugt, %spans, %mx_i4 : index
+  %mx_lim = scf.select %mx_gt4, %mx_c16, %mx_c8 : i32
   %mx_sp_w = scf.select %mx_is2, %mx_c4, %mx_c2 : i32
-  %mx_hs, %mx_hn, %mx_live = scf.for %mx_s = [%c0 to %spans step %c1](%hs = %mx_f0 : i1, %hn = %mx_f0 : i1, %lv = %c0_i32 : i32) -> (i1, i1, i32) {
+  %mx_hs, %mx_hn, %mx_live, %mx_gt8 = scf.for %mx_s = [%c0 to %spans step %c1](%hs = %mx_f0 : i1, %hn = %mx_f0 : i1, %lv = %c0_i32 : i32, %gt8 = %mx_f0 : i1) -> (i1, i1, i32, i1) {
     %mx_sr = index.assume %mx_s [lt(%mx_s, %plan_extent)] : index
     %mx_ln = view.load %requests[%mx_sr, 0] : view<[%plan_extent]x9xi32> -> i32
     %mx_cr = view.load %requests[%mx_sr, 7] : view<[%plan_extent]x9xi32> -> i32
@@ -2709,11 +2713,15 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
     %nhn = scalar.ori %hn, %mx_ns : i1
     %add_lv = scf.select %mx_sp, %mx_sp_w, %mx_ln : i32
     %nlv = scalar.addi %lv, %add_lv : i32
-    scf.yield %nhs, %nhn, %nlv : i1, i1, i32
+    %mx_lgt8 = scalar.cmpi sgt, %mx_ln, %mx_c8 : i32
+    %mx_pgt8 = scalar.andi %mx_ns, %mx_lgt8 : i1
+    %ngt8 = scalar.ori %gt8, %mx_pgt8 : i1
+    scf.yield %nhs, %nhn, %nlv, %ngt8 : i1, i1, i32, i1
   }
   %mx_both = scalar.andi %mx_hs, %mx_hn : i1
-  %mx_ovf = scalar.cmpi sgt, %mx_live, %mx_c8 : i32
-  %mx_need = scalar.andi %mx_both, %mx_ovf : i1
+  %mx_ovf = scalar.cmpi sgt, %mx_live, %mx_lim : i32
+  %mx_bad = scalar.ori %mx_ovf, %mx_gt8 : i1
+  %mx_need = scalar.andi %mx_both, %mx_bad : i1
   %mx_flag = scalar.extui %mx_need : i1 to i32
   %mx_at = index.constant 1680 : offset
   %mx_v = buffer.view %control_state[%mx_at] : buffer -> view<2xi32>
@@ -2811,7 +2819,21 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
     %vpf_stage_e = view.load %vpf_v_e[0] : view<2xi32> -> i32
     %vpf_mixed_e = view.load %vpf_v_e[1] : view<2xi32> -> i32
     %use_vpf_e = scalar.cmpi ne, %vpf_mixed_e, %c0 : i32
-    %vstage = scf.select %use_vpf_e, %vpf_stage_e, %vstage_table : i32
+    %v16_at_e = index.constant 1688 : offset
+    %v16_v_e = buffer.view %control_state[%v16_at_e] : buffer -> view<2xi32>
+    %v16_stage_e = view.load %v16_v_e[0] : view<2xi32> -> i32
+    %sk_base_e = index.constant 1696 : offset
+    %sk_off_e = index.cast %shape_index : index to offset
+    %sk_at_e = index.add %sk_base_e, %sk_off_e : offset
+    %sk_e = buffer.load.i8.u %control_state[%sk_at_e]
+    %c4_sp_e = scalar.constant 4 : i32
+    %gt4_sp_e = scalar.cmpi sgt, %span_count, %c4_sp_e : i32
+    %is_sm_e = scalar.cmpi eq, %sk_e, %c1 : i32
+    %has_v16_e = scalar.cmpi ne, %v16_stage_e, %c0 : i32
+    %need_v16_a = scalar.andi %gt4_sp_e, %is_sm_e : i1
+    %need_v16_e = scalar.andi %need_v16_a, %has_v16_e : i1
+    %vstage_base = scf.select %need_v16_e, %v16_stage_e, %vstage_table : i32
+    %vstage = scf.select %use_vpf_e, %vpf_stage_e, %vstage_base : i32
     %completion = func.call @execute_7(%vstage, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)
     %count64 = scalar.extui %span_count : i32 to i64
     %record = scalar.constant 40 : i64
@@ -2845,7 +2867,25 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
     } else {
       scf.yield %metadata : hal.buffer
     }
-    %wstage = view.load %warm_view[%shape_index] : view<128xi32> -> i32
+    %wstage_table = view.load %warm_view[%shape_index] : view<128xi32> -> i32
+    %vpf_at_w = index.constant 1680 : offset
+    %vpf_v_w = buffer.view %control_state[%vpf_at_w] : buffer -> view<2xi32>
+    %vpf_mixed_w = view.load %vpf_v_w[1] : view<2xi32> -> i32
+    %not_vpf_w = scalar.cmpi eq, %vpf_mixed_w, %c0 : i32
+    %w32_at_w = index.constant 1688 : offset
+    %w32_v_w = buffer.view %control_state[%w32_at_w] : buffer -> view<2xi32>
+    %w32_stage_w = view.load %w32_v_w[1] : view<2xi32> -> i32
+    %sk_base_w = index.constant 1696 : offset
+    %sk_off_w = index.cast %shape_index : index to offset
+    %sk_at_w = index.add %sk_base_w, %sk_off_w : offset
+    %sk_w = buffer.load.i8.u %control_state[%sk_at_w]
+    %c2_sk_w = scalar.constant 2 : i32
+    %is_64_w = scalar.cmpi eq, %sk_w, %c2_sk_w : i32
+    %has_w32_w = scalar.cmpi ne, %w32_stage_w, %c0 : i32
+    %uw32_a = scalar.andi %verify, %is_64_w : i1
+    %uw32_b = scalar.andi %not_vpf_w, %has_w32_w : i1
+    %use_w32_w = scalar.andi %uw32_a, %uw32_b : i1
+    %wstage = scf.select %use_w32_w, %w32_stage_w, %wstage_table : i32
     %warm = func.call @execute_6(%wstage, %residual, %accepted, %draft_origins, %draft_cache, %carry, %tokens) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)
     scf.yield %warm : i64
   } else {

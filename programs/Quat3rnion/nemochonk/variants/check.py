@@ -11,7 +11,7 @@ from loom.model import ModelCard
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MEASURED = "8bee3170cdae5107bc225a23f5c362d8216d8e4f3c0edfc2848757e36ea987fc"
+MEASURED = "d671ef366556f9bce230b6e50bc340edcdafe0fc6914683c95995333b0a25c62"
 
 
 class PackageTests(unittest.TestCase):
@@ -25,8 +25,8 @@ class PackageTests(unittest.TestCase):
             parsed = json.loads(card)
             self.assertEqual(parsed["model"]["id"], "Quat3rnion/nemochonk")
             exec_cfg = parsed["presets"]["chat"]["execution"]
-            self.assertEqual(exec_cfg["rows"], 4)
-            self.assertEqual(exec_cfg["max_sessions"], 4)
+            self.assertEqual(exec_cfg["rows"], 8)
+            self.assertEqual(exec_cfg["max_sessions"], 8)
             self.assertEqual(exec_cfg["context_capacity"], 1048576)
             self.assertEqual(exec_cfg["prefill_capacity"], 4096)
             self.assertEqual(exec_cfg["draft_depth"], 7)

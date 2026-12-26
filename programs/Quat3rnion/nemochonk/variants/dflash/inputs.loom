@@ -1,63 +1,6 @@
 // Stage only valid prior positions, then embed the anchor and seven masks.
 // Only a single speculative span with an empty first guess and at least
 // two available proposal slots can enable the indirect launches.
-kernel.def export("dflash_read_live_ring") @dflash_read_live_ring(%active: buffer) {
-  %tiles = index.constant 2 : index
-  %rows = index.constant 2048 : index
-  %threads = index.constant 256 : index
-  %one = index.constant 1 : index
-  %route_off = index.constant 0 : offset
-  %route_view = buffer.view %active[%route_off] : buffer -> view<1xi32>
-  %route_flag = view.load %route_view[0] : view<1xi32> -> i32
-  %route_zero = scalar.constant 0 : i32
-  %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
-  %route_groups = scalar.constant 2 : i32
-  %route_n = scf.select %route_on, %route_groups, %route_zero : i32
-  %route_safe = scalar.assume %route_n [range(%route_n, 0, 2)] : i32
-  %route_x = index.cast %route_safe : i32 to index
-  kernel.launch.config workgroups(%route_x, %rows, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%residual: buffer, %geometry: buffer, %layer: index, %keys: buffer, %values: buffer) {
-  %o = index.constant 0 : offset
-  %ring_at = index.constant 51036416 : offset
-  %ring = buffer.view %residual[%ring_at] : buffer -> view<4x5x2048x4x128xbf16>
-  %meta = buffer.view %geometry[%o] : buffer -> view<3xi32>
-  %k = buffer.view %keys[%o] : buffer -> view<2056x2x128xf32>
-  %v = buffer.view %values[%o] : buffer -> view<2056x2x128xf32>
-  %row = kernel.workgroup.id<y> : index
-  %r = index.cast %row : index to i32
-  %limit = view.load %meta[0] : view<3xi32> -> i32
-  %active = scalar.cmpi ult, %r, %limit : i32
-  scf.if %active {
-    %beg = view.load %meta[1] : view<3xi32> -> i32
-    %request = view.load %meta[2] : view<3xi32> -> i32
-    %req_bound = scalar.assume %request [range(%request, 0, 3)] : i32
-    %slot = index.cast %req_bound : i32 to index
-    %mask = scalar.constant 2047 : i32
-    %absolute = scalar.addi %beg, %r : i32
-    %wrapped = scalar.andi %absolute, %mask : i32
-    %valid = scalar.assume %wrapped [range(%wrapped, 0, 2047)] : i32
-    %loc = index.cast %valid : i32 to index
-    %tile = kernel.workgroup.id<x> : index
-    %lane = kernel.workitem.id<x> : index
-    %c256 = index.constant 256 : index
-    %c128 = index.constant 128 : index
-    %two = index.constant 2 : index
-    %flat = index.madd %tile, %c256, %lane : index
-    %stream = index.div %flat, %c128 : index
-    %dim = index.rem %flat, %c128 : index
-    %layer_bound = index.assume %layer [range(%layer, 0, 4)] : index
-    %word = view.load %ring[%slot, %layer_bound, %loc, %stream, %dim] : view<4x5x2048x4x128xbf16> -> bf16
-    %f = scalar.extf %word : bf16 to f32
-    %is_key = index.cmp ult, %stream, %two : index
-    scf.if %is_key {
-      view.store %f, %k[%row, %stream, %dim] : f32, view<2056x2x128xf32>
-    } else {
-      %head = index.sub %stream, %two : index
-      view.store %f, %v[%row, %head, %dim] : f32, view<2056x2x128xf32>
-    }
-  }
-  kernel.return
-}
 kernel.def export("dflash_draft_metadata") @dflash_draft_metadata() {
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
@@ -66,11 +9,11 @@ kernel.def export("dflash_draft_metadata") @dflash_draft_metadata() {
   %g = buffer.view %geometry[%o] : buffer -> view<3xi32>
   %s = buffer.view %sampler[%o] : buffer -> view<3xi32>
   %record_at = index.constant 16 : offset
-  %records = buffer.view %request[%record_at] : buffer -> view<4x9xi32>
-  %request_slot = view.load %records[0, 3] : view<4x9xi32> -> i32
-  %start = view.load %records[0, 1] : view<4x9xi32> -> i32
-  %cursor = view.load %records[0, 4] : view<4x9xi32> -> i32
-  %seed = view.load %records[0, 8] : view<4x9xi32> -> i32
+  %records = buffer.view %request[%record_at] : buffer -> view<8x9xi32>
+  %request_slot = view.load %records[0, 3] : view<8x9xi32> -> i32
+  %start = view.load %records[0, 1] : view<8x9xi32> -> i32
+  %cursor = view.load %records[0, 4] : view<8x9xi32> -> i32
+  %seed = view.load %records[0, 8] : view<8x9xi32> -> i32
   %safe = scalar.assume %cursor [range(%cursor, 0, 4095)] : i32
   %idx = index.cast %safe : i32 to index
   %at = func.call @packet_offset(%request, %idx) : (buffer, index) -> (offset)
@@ -87,8 +30,8 @@ kernel.def export("dflash_draft_metadata") @dflash_draft_metadata() {
   view.store %id, %s[2] : i32, view<3xi32>
   %header = buffer.view %request[%o] : buffer -> view<4xi32>
   %single = view.load %header[0] : view<4xi32> -> i32
-  %slots = view.load %records[0, 0] : view<4x9xi32> -> i32
-  %flags = view.load %records[0, 6] : view<4x9xi32> -> i32
+  %slots = view.load %records[0, 0] : view<8x9xi32> -> i32
+  %flags = view.load %records[0, 6] : view<8x9xi32> -> i32
   %zero = scalar.constant 0 : i32
   %one = scalar.constant 1 : i32
   %spec_bit = scalar.constant 4 : i32

@@ -4,10 +4,10 @@ This Loom 0.3.0 package for AMD Strix Halo (gfx1151) uses an
 optimized **mixed-precision WMMA + FP16-attention conversion** of the
 [stock checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07)
 or the [abliterated checkpoint](https://huggingface.co/Quat3rnion/NemoChonk-Nano-95B-A7B-Preview-abliterated/tree/945f590642a107e70afecc58303282876cf4a112)
-with **4 concurrent lanes × 1,048,576-token (1M) context via block-32 Q8_0 KV +
-indexer caches (`rows = 4`, `context_capacity = 1048576`)**, **hybrid 6-gram +
-MTP speculative drafting (`draft_depth = 7`)**, and **in-place coalesced MXFP4
-MoE packing (31 text files, 65.5 GiB)**. The Pixtral image component uses
+with **8 concurrent lanes × 1,048,576-token (1M) context via block-32 Q8_0 KV +
+indexer caches (`rows = 8`, `max_sessions = 8`, `context_capacity = 1048576`)**,
+**hybrid 6-gram + MTP speculative drafting (`draft_depth = 7`)**, and **in-place
+coalesced MXFP4 MoE packing (31 text files, 65.5 GiB)**. The Pixtral image component uses
 one additional BF16 file (3.11 GiB) for the 30-layer encoder, 2 × 2 patch
 merger, and language adapter.
 The abliterated variant can reduce safeguards and affect accuracy. Review the
@@ -26,30 +26,28 @@ weights, packing MXFP4 expert panels in-place, and aligning Q4_0 codes and
 scales change their layout, not their values.
 
 The default graph uses:
-- **1M-context block-32 Q8_0 KV + indexer caches (`rows = 4`,
-  `context_capacity = 1,048,576`)**: Each sparse attention layer stores
-  symmetric block-32 Q8_0 planes (`i8` data + `f16` scales: 272 B/tok K,
+- **1M-context block-32 Q8_0 KV + indexer caches (`rows = 8`,
+  `max_sessions = 8`, `context_capacity = 1,048,576`)**: Each sparse attention
+  layer stores symmetric block-32 Q8_0 planes (`i8` data + `f16` scales: 272 B/tok K,
   272 B/tok V, 136 B/tok indexer = 680 B/tok/layer vs 2,560 B/tok FP32, a
   3.76× compression). The planes live in Loom's paged cache, 64 positions to a
-  page. A lane uses 6,120 bytes per token it holds, drafter included, so four
-  full 1M lanes need 23.9 GiB and short prompts need little. Lanes that share
-  a prefix share its pages. All 8 decode/verify score kernels (`dsa*_score*`)
-  use dynamic-bound strided loops (`blk_lim =
-  min((max_pos >> 2) + 1, 262144)` with `max_pos >= 2048` zero-iteration short-
-  circuit), paired with exact 4-pass streaming 8-bit MSB radix top-2048
-  selection (`dsa*_select_k`) over up to 1M keys. Linear-attention states and
-  attention accumulators remain FP32.
+  page. A lane uses 6,120 bytes per token it holds, drafter included, so short
+  prompts need little memory and eight concurrent sessions fit comfortably in
+  128 GiB UMA (lanes that share a prefix share its pages). Decode/verify score
+  kernels (`dsa*_score*`, including 8-slot `dsa16c_*` and `dsa8*_carry_*`) use
+  dynamic-bound strided loops with `max_pos >= 2048` zero-iteration short-
+  circuit, paired with streaming radix top-2048 selection (`dsa*_select_k`) over
+  up to 1M keys. Linear-attention states and attention accumulators remain FP32.
 - **Prefill (4,096-token chunks, multi-span aware)**: Register-B BF16 WMMA
   routed experts (`pp_moe_w1` / `pp_moe_w2`) reading in-place coalesced MXFP4
   weights. A parallel histogram, prefix scan and scatter group routes by
   expert. Each workgroup reuses decoded weights for up to 128 routes.
   Both projections load activations only for live routes. The final mix
   sums the ten contributions in router order. The sparse indexer
-  (`dsa128_score_m`) shares 32 Q8_0 keys across 16 waves for 128 queries.
-  `dsa128_select_k` keeps FP32 scores and uses three radix passes to
-  select the top 2,048 keys. Both prefill paths use 512 score and selection
-  launches per chunk, down from 1,024. The maximum score buffer size
-  increased from 256 to 512 MiB. Prefill also uses
+  (`dsa512_score_m` / `dsa512_select_k`) scores 512 queries per slice into a
+  512 MiB u16 score scratch buffer (256 score and selection launches per
+  4,096-token chunk across both prefill paths) and supports all 8 resident
+  lanes. Prefill also uses
   4,096-token FP16-WMMA sparse attention with
   Q8_0 dequantizing pack (`dsa2048_wmma_pack_m`), FP16 GDP Q/K/V intermediates with
   64-row/WG multi-span depthwise conv (`batch_gdp_conv_{q,k,v}_m`), 2-Stage
@@ -65,31 +63,30 @@ The default graph uses:
   Normalization runs separately, with one wave per head and four heads
   per workgroup. Each dual residual pack now uses a 24 MiB secondary
   buffer instead of 48 MiB.
-- **Hybrid 6-gram + MTP speculative drafting (`draft_depth = 7`, `rows = 4`)**:
+- **Hybrid 6-gram + MTP speculative drafting (`draft_depth = 7`, `rows = 8`)**:
   Per-lane 65,536-token rolling ring history buffer in `%carry`
   (`hist_append_multi`, `hist[pos & 65535]`) feeds a 512-thread GPU
-  longest-match suffix matcher (`ngram_propose_{1,2,4}`) before the MTP pass:
+  longest-match suffix matcher (`ngram_propose_{1,2,4,8}`) before the MTP pass:
   on an exact 6-gram+ hit it drafts up to 7 continuation tokens (`sc == 1`) or
   3 per lane (`sc == 2`) and skips the S=1 MTP neural pass via gated kernels
-  (`*_g` + `mtp_short_head_{1,2,4}` early exit); on a miss it falls back to
-  1-token MTP drafting with zero prose regression.
-- **Compacted dynamic verification & warm (`v8c`, `warm_c32`, gap-free `vpf`)**:
-  All 1/2/4-lane verification (`2 < tokens <= 32`) compacts live tokens into
-  `0..nlive-1` (`<= 8`) via `map_tokens_c8`, runs dynamic-`nlive` (`<= 2 / <= 4 / <= 8`)
-  Q4_0 GEMVs (`v8c_q4_linear_*`, `v8c_fuse_*`), exact 128-thread `v8c_fuse_tiny`,
-  compensated-softplus `v8c_gdp_prep`, multi-snapshot rollback (`v8c_gdp_step` +
-  `spec_commit_c`, 7 snapshots), `nlive`-gated per-token early exits across all
-  16 per-token kernels, and exact Nemotron-3 `bf16(relu(tanh(bf16(x)*0.0625)*16)^2)`
-  activations across every lane. Drafter catch-up (`4 < width <= 32`) uses
-  compacted dynamic Q4 `warm_c32` (`10.6 MB` vs `37.7 MB` BF16). Mixed
-  prefill+decode epochs exceeding 8 live tokens route cleanly through gap-free
-  `vpf_pack_meta` / `vpf_pack_tokens` / `vpf_scatter_export`.
+  (`*_g` + `mtp_short_head_{1,2,4,8}` early exit); on a miss it falls back to
+  MTP drafting with zero prose regression.
+- **Compacted dynamic verification & warm (`v8c`, `v16c`, `warm_c32`, gap-free `vpf`)**:
+  1–4-lane verification (`<= 8` live tokens) compacts into `v8c`; 5–8-lane
+  verification (`<= 16` live tokens, each plain span `<= 8`) compacts into
+  `v16c` (`map_tokens_c16`, 2-barrier `v16c_gdp_fused`, `v16_moe_w1/w2`,
+  `dsa16c_*`, `p8` proposer). Mixed prefill+decode epochs exceeding the compact
+  capacity or containing a plain span longer than 8 tokens route cleanly through
+  gap-free `vpf_pack_meta` / `vpf_pack_tokens` / `vpf_scatter_export`.
 
-It supports up to **4 concurrent requests**, a **1,048,576-token (1M)** context
-per lane and 4,096-token prefill chunks. The preset sets `max_sessions` to 4, so
-further requests wait. Do not set `HALOGEN_KV_SLOTS` above 4: it replaces that
-limit, and the kernels serve at most four lanes. The installer sets a default
-output limit of 8,192 tokens and a cap of 65,536 tokens.
+It supports up to **8 concurrent requests**, a **1,048,576-token (1M)** context
+per lane and 4,096-token prefill chunks. The preset sets `rows` and
+`max_sessions` to 8. Do not set `HALOGEN_KV_SLOTS` above 8: it replaces that
+limit, and the kernels serve at most eight lanes. The installer defaults to
+`HALOGEN_KV_SLOTS=4` for conservative memory usage; pass `--slots 8` (or
+`--slots 2`) to `tools/install.py` to select 8 (or 2) concurrent sessions
+(`--slots 8` uses Halogen 0.24.2). The installer sets a default output limit of
+8,192 tokens and a cap of 65,536 tokens.
 
 ### Cache retention
 
@@ -292,9 +289,9 @@ podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
   -v "$PACKAGE:/models/nemochonk:ro" \
   -e HALOGEN_CHECKPOINT=/models/nemochonk \
   -e HALOGEN_LOOM_PRESET=chat -e HALOGEN_LOOM_MODE=native \
-  -e HALOGEN_KV_SLOTS=4 \
+  -e HALOGEN_KV_SLOTS=8 \
   -e HALOGEN_MAX_TOKENS_DEFAULT=8192 -e HALOGEN_MAX_TOKENS_CAP=65536 \
-  ghcr.io/peonist-ai/halogen-flash-server:0.23.11
+  ghcr.io/peonist-ai/halogen-flash-server:0.24.2
 ```
 
 Check that `/health` reports native mode and `mistral_v15` in `loom`.

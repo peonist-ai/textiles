@@ -88,7 +88,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %limits_ok = scalar.andi %few_shapes, %short_context : i1
   %supported = scalar.andi %mode_ok, %limits_ok : i1
   %one_nemo = scalar.constant 1 : i64
-  %max_rows = scalar.constant 4 : i64
+  %max_rows = scalar.constant 8 : i64
   %row_ge1 = scalar.cmpi uge, %rows, %one_nemo : i64
   %row_le4 = scalar.cmpi ule, %rows, %max_rows : i64
   %one_row = scalar.andi %row_ge1, %row_le4 : i1
@@ -242,6 +242,24 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
         %vpf_v = buffer.view %state[%vpf_at] : buffer -> view<2xi32>
         view.store %vstage, %vpf_v[0] : i32, view<2xi32>
       }
+      %c32_sh = scalar.constant 32 : i64
+      %c64_sh = scalar.constant 64 : i64
+      %is_v16_sh = scalar.cmpi eq, %tokens, %c64_sh : i64
+      scf.if %is_v16_sh {
+        %v16_at = index.constant 1688 : offset
+        %v16_v = buffer.view %state[%v16_at] : buffer -> view<2xi32>
+        view.store %vstage, %v16_v[0] : i32, view<2xi32>
+      }
+      %sk_le32 = scalar.cmpi ule, %tokens, %c32_sh : i64
+      %sk_0 = scalar.constant 0 : i32
+      %sk_1 = scalar.constant 1 : i32
+      %sk_2 = scalar.constant 2 : i32
+      %sk_a = scf.select %is_v16_sh, %sk_2, %sk_0 : i32
+      %sk_val = scf.select %sk_le32, %sk_1, %sk_a : i32
+      %sk_base = index.constant 1696 : offset
+      %sk_ioff = index.cast %i : index to offset
+      %sk_at = index.add %sk_base, %sk_ioff : offset
+      buffer.store.i8 %sk_val, %state[%sk_at]
       %wstage = func.call @stage(%warm_root, %tag) : (buffer, i64) -> (i32)
       func.call @config_i64(%wstage, %context_key, %context) : (i32, buffer, i64)
       func.call @config_i64(%wstage, %pool_key, %pool) : (i32, buffer, i64)
@@ -263,6 +281,12 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
       func.call @parameter(%wstage, %wstage_b6, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
 
       view.store %wstage, %warm_view[%i] : i32, view<[%count]xi32>
+      %is_w32_sh = scalar.cmpi eq, %tokens, %c32_sh : i64
+      scf.if %is_w32_sh {
+        %w32_at = index.constant 1688 : offset
+        %w32_v = buffer.view %state[%w32_at] : buffer -> view<2xi32>
+        view.store %wstage, %w32_v[1] : i32, view<2xi32>
+      }
     }
     %draft_at = index.constant 1664 : offset
     %draft_view = buffer.view %state[%draft_at] : buffer -> view<3xi32>

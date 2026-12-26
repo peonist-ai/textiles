@@ -48,7 +48,9 @@ programs and weights that match the program's layout.
 
 NemoChonk requires 31 text files with in-place coalesced expert weights and
 `parameter/vision.safetensors`. The default is the public stock package.
-Use `--variant abliterated` for the public abliterated package. You can also
+Use `--variant abliterated` for the public abliterated package, and `--slots 8`
+(default `4`, supports `2`, `4`, or `8`) for up to 8 concurrent sessions on
+Halogen 0.24.2. You can also
 [convert the source checkpoint](programs/Quat3rnion/nemochonk/README.md#prepare-a-local-package).
 
 NemoChonk keeps two prompt prefixes in memory by default. To keep text

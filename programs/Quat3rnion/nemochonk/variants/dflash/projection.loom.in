@@ -1,5 +1,5 @@
 kernel.def export("proj_${rows}_${cols}") @proj_${rows}_${cols}(%active: buffer) {
-  %groups = index.constant ${groups} : index
+  %groups = index.constant ${tiles} : index
   %threads = index.constant 128 : index
   %one = index.constant 1 : index
   %route_off = index.constant 0 : offset
@@ -7,27 +7,32 @@ kernel.def export("proj_${rows}_${cols}") @proj_${rows}_${cols}(%active: buffer)
   %route_flag = view.load %route_view[0] : view<1xi32> -> i32
   %route_zero = scalar.constant 0 : i32
   %route_on = scalar.cmpi ne, %route_flag, %route_zero : i32
-  %route_groups = scalar.constant ${groups} : i32
+  %route_groups = scalar.constant ${tiles} : i32
   %route_n = scf.select %route_on, %route_groups, %route_zero : i32
-  %route_safe = scalar.assume %route_n [range(%route_n, 0, ${groups})] : i32
+  %route_safe = scalar.assume %route_n [range(%route_n, 0, ${tiles})] : i32
   %route_x = index.cast %route_safe : i32 to index
   kernel.launch.config workgroups(%route_x, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%weight: buffer, %scale: buffer, %query: buffer, %output: buffer) {
   %offset = index.constant 0 : offset
-  %group = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<x> : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
-  %waves = index.constant 4 : index
   %c16 = index.constant 16 : index
   %i0 = index.constant 0 : index
   %i1 = index.constant 1 : index
+  %split = index.constant 4 : index
   %scale_groups = index.constant ${scales} : index
+  %k_blocks = index.div %scale_groups, %split : index
+  %start_k = index.mul %wave, %k_blocks : index
+  %end_k = index.add %start_k, %k_blocks : index
   %lane16 = index.rem %lane, %c16 : index
   %half = index.div %lane, %c16 : index
   %i8 = index.constant 8 : index
   %token = index.rem %lane16, %i8 : index
-  %tile = index.madd %group, %waves, %wave : index
   %row = index.madd %tile, %c16, %lane16 : index
+  %lds_size = index.constant 2048 : offset
+  %lds = buffer.alloca<workgroup> align(16) %lds_size : buffer
+  %partials = buffer.view %lds[%offset] : buffer -> view<4x8x16xf32>
   %w0 = buffer.assume.alignment %weight {minimum_alignment = 16} : buffer
   %x0 = buffer.assume.alignment %query {minimum_alignment = 16} : buffer
   %w = buffer.view %w0[%offset] : buffer -> view<${tiles}x${scales}x4x16x8xi8>
@@ -39,7 +44,7 @@ kernel.def export("proj_${rows}_${cols}") @proj_${rows}_${cols}(%active: buffer)
   %bias = vector.splatf 8.0 : vector<16xf16>
   %seed = vector.splatf 0.0 : vector<8xf32>
   %init = vector.fragment<init> %seed shape [%c16, %c16] : vector<8xf32>
-  %result = scf.for %g = [%i0 to %scale_groups step %i1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+  %result = scf.for %g = [%start_k to %end_k step %i1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
     %ds = view.load %d[%tile, %g, %lane16] : view<${tiles}x${scales}x16xf16> -> f16
     %dv = vector.splat %ds : vector<16xf16>
     %code0 = vector.load %w[%tile, %g, 0, %lane16, 0] : view<${tiles}x${scales}x4x16x8xi8> -> vector<8xi8>
@@ -91,18 +96,50 @@ kernel.def export("proj_${rows}_${cols}") @proj_${rows}_${cols}(%active: buffer)
   %base0 = index.constant 0 : index
   %out_slot0 = index.add %base0, %half : index
   %result0 = vector.extract %result[0] : vector<8xf32> -> f32
-  view.store %result0, %y[%out_slot0, %row] : f32, view<8x${rows}xf32>
+  view.store %result0, %partials[%wave, %out_slot0, %lane16] : f32, view<4x8x16xf32>
   %base1 = index.constant 2 : index
   %out_slot1 = index.add %base1, %half : index
   %result1 = vector.extract %result[1] : vector<8xf32> -> f32
-  view.store %result1, %y[%out_slot1, %row] : f32, view<8x${rows}xf32>
+  view.store %result1, %partials[%wave, %out_slot1, %lane16] : f32, view<4x8x16xf32>
   %base2 = index.constant 4 : index
   %out_slot2 = index.add %base2, %half : index
   %result2 = vector.extract %result[2] : vector<8xf32> -> f32
-  view.store %result2, %y[%out_slot2, %row] : f32, view<8x${rows}xf32>
+  view.store %result2, %partials[%wave, %out_slot2, %lane16] : f32, view<4x8x16xf32>
   %base3 = index.constant 6 : index
   %out_slot3 = index.add %base3, %half : index
   %result3 = vector.extract %result[3] : vector<8xf32> -> f32
-  view.store %result3, %y[%out_slot3, %row] : f32, view<8x${rows}xf32>
+  view.store %result3, %partials[%wave, %out_slot3, %lane16] : f32, view<4x8x16xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %reduce = index.cmp eq, %wave, %i0 : index
+  scf.if %reduce {
+    %p0_1 = view.load %partials[1, %out_slot0, %lane16] : view<4x8x16xf32> -> f32
+    %s0_1 = scalar.addf %result0, %p0_1 : f32
+    %p0_2 = view.load %partials[2, %out_slot0, %lane16] : view<4x8x16xf32> -> f32
+    %s0_2 = scalar.addf %s0_1, %p0_2 : f32
+    %p0_3 = view.load %partials[3, %out_slot0, %lane16] : view<4x8x16xf32> -> f32
+    %s0_3 = scalar.addf %s0_2, %p0_3 : f32
+    view.store %s0_3, %y[%out_slot0, %row] : f32, view<8x${rows}xf32>
+    %p1_1 = view.load %partials[1, %out_slot1, %lane16] : view<4x8x16xf32> -> f32
+    %s1_1 = scalar.addf %result1, %p1_1 : f32
+    %p1_2 = view.load %partials[2, %out_slot1, %lane16] : view<4x8x16xf32> -> f32
+    %s1_2 = scalar.addf %s1_1, %p1_2 : f32
+    %p1_3 = view.load %partials[3, %out_slot1, %lane16] : view<4x8x16xf32> -> f32
+    %s1_3 = scalar.addf %s1_2, %p1_3 : f32
+    view.store %s1_3, %y[%out_slot1, %row] : f32, view<8x${rows}xf32>
+    %p2_1 = view.load %partials[1, %out_slot2, %lane16] : view<4x8x16xf32> -> f32
+    %s2_1 = scalar.addf %result2, %p2_1 : f32
+    %p2_2 = view.load %partials[2, %out_slot2, %lane16] : view<4x8x16xf32> -> f32
+    %s2_2 = scalar.addf %s2_1, %p2_2 : f32
+    %p2_3 = view.load %partials[3, %out_slot2, %lane16] : view<4x8x16xf32> -> f32
+    %s2_3 = scalar.addf %s2_2, %p2_3 : f32
+    view.store %s2_3, %y[%out_slot2, %row] : f32, view<8x${rows}xf32>
+    %p3_1 = view.load %partials[1, %out_slot3, %lane16] : view<4x8x16xf32> -> f32
+    %s3_1 = scalar.addf %result3, %p3_1 : f32
+    %p3_2 = view.load %partials[2, %out_slot3, %lane16] : view<4x8x16xf32> -> f32
+    %s3_2 = scalar.addf %s3_1, %p3_2 : f32
+    %p3_3 = view.load %partials[3, %out_slot3, %lane16] : view<4x8x16xf32> -> f32
+    %s3_3 = scalar.addf %s3_2, %p3_3 : f32
+    view.store %s3_3, %y[%out_slot3, %row] : f32, view<8x${rows}xf32>
+  }
   kernel.return
 }
