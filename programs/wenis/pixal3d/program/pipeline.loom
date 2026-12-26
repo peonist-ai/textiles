@@ -1,0 +1,182 @@
+// End-to-end native Loom command pipeline for TencentARC Pixal3D (TRELLIS.2 backbone, 512 & 1024_cascade).
+config.decl @t3d.res_mode : %value: index where [range(%value, 0, 2)]
+config.decl @t3d.steps : %value: index where [range(%value, 1, 50)]
+config.decl @t3d.in_height : %value: index where [range(%value, 64, 4096)]
+config.decl @t3d.in_width : %value: index where [range(%value, 64, 4096)]
+config.decl @t3d.skip_birefnet : %value: index where [range(%value, 0, 1)]
+config.decl @t3d.fov_mdeg : %value: index where [range(%value, 0, 179000)]
+
+command.decl @t3d_stage0_preprocess(%in_h: index, %in_w: index, %skip_birefnet: i1) launch(%w: buffer, %meta_buf: buffer, %rgba_u8: buffer, %alpha_1024: buffer, %img_512_01: buffer, %img_512_norm: buffer, %img_1024_01: buffer, %img_1024_norm: buffer)
+command.decl @t3d_dinov3_encode_512() launch(%w: buffer, %img_norm: buffer, %out_f32: buffer, %out_bf16: buffer)
+command.decl @t3d_dinov3_encode_1024() launch(%w: buffer, %img_norm: buffer, %out_f32: buffer, %out_bf16: buffer)
+command.decl @p3d_moge_estimate_camera(%use_override_fov: i1, %override_fov: f32) launch(%w: buffer, %img_512_norm: buffer, %cam_buf: buffer)
+command.decl @p3d_naf_upsample(%s_in: index, %s_out: index, %hk: index) launch(%w: buffer, %img_01: buffer, %dinov3_f32: buffer, %hr_out: buffer)
+command.decl @p3d_sample_ss(%rows_cap: index, %kv_cap: index, %kv_valid: index, %grid_m: index, %grid_q: index, %use_meta: i1, %meta_slot: index, %steps: index) launch(%w: buffer, %req_buf: buffer, %meta_buf: buffer, %coords_buf: buffer, %cond_bf16: buffer, %proj_bf16: buffer, %cat_f32: buffer, %x_out_f32: buffer)
+command.decl @t3d_ss_decode(%pool2: i1, %max_cap: index, %meta_slot: index) launch(%w: buffer, %z_s_f32: buffer, %logits_out_f32: buffer, %coords_out_i32: buffer, %meta_buf: buffer)
+command.decl @p3d_sample_shape_512(%rows_cap: index, %kv_cap: index, %kv_valid: index, %grid_m: index, %grid_q: index, %use_meta: i1, %meta_slot: index, %steps: index) launch(%w: buffer, %req_buf: buffer, %meta_buf: buffer, %coords_buf: buffer, %cond_bf16: buffer, %proj_bf16: buffer, %cat_f32: buffer, %x_out_f32: buffer)
+command.decl @p3d_sample_shape_1024(%rows_cap: index, %kv_cap: index, %kv_valid: index, %grid_m: index, %grid_q: index, %use_meta: i1, %meta_slot: index, %steps: index) launch(%w: buffer, %req_buf: buffer, %meta_buf: buffer, %coords_buf: buffer, %cond_bf16: buffer, %proj_bf16: buffer, %cat_f32: buffer, %x_out_f32: buffer)
+command.decl @p3d_sample_tex(%rows_cap: index, %kv_cap: index, %kv_valid: index, %grid_m: index, %grid_q: index, %use_meta: i1, %meta_slot: index, %steps: index) launch(%w: buffer, %req_buf: buffer, %meta_buf: buffer, %coords_buf: buffer, %cond_bf16: buffer, %proj_bf16: buffer, %cat_f32: buffer, %x_out_f32: buffer)
+command.decl @t3d_shape_scvae_decode(%coords_only: i1) launch(%w: buffer, %meta_buf: buffer, %lat_f32: buffer, %coords_in: buffer, %sub0: buffer, %sub1: buffer, %sub2: buffer, %sub3: buffer, %fine_coords_out: buffer, %feats_out_f32: buffer)
+command.decl @t3d_tex_scvae_decode(%coords_only: i1) launch(%w: buffer, %meta_buf: buffer, %lat_f32: buffer, %coords_in: buffer, %sub0: buffer, %sub1: buffer, %sub2: buffer, %sub3: buffer, %fine_coords_out: buffer, %feats_out_f32: buffer)
+command.decl @t3d_quantize_unique_64(%n_cap: index, %max_out: index, %in_slot: index, %out_slot: index) launch(%meta_buf: buffer, %hr_coords: buffer, %slat_coords_out: buffer)
+command.decl @p3d_retain_shape_1024() launch(%w: buffer, %meta_buf: buffer)
+
+kernel.decl @p3d_proj_grid_sample(%grid_m: index) launch(%rows_cap: index, %grid_res: index, %img_res: index, %lr_s: index, %hr_s: index, %grid_m: index, %is_dense16: i1, %use_meta: i1, %meta_slot: index, %use_f1024: i1, %meta_buf: buffer, %cam_buf: buffer, %coords_i32: buffer, %dinov3_f32: buffer, %hr_f32: buffer, %proj_bf16: buffer)
+kernel.decl @dit_slat_norm_32(%grid_m: index) launch(%rows_cap: index, %grid_m: index, %meta_slot: index, %invert: i1, %meta_buf: buffer, %in_f32: buffer, %mean_f32: buffer, %std_f32: buffer, %out_f32: buffer)
+kernel.decl @t3d_meta_copy() launch(%src_slot: index, %dst_slot: index, %meta_buf: buffer)
+kernel.decl @t3d_pack_ovoxel_output(%grid_w: index) launch(%max_fine: index, %out_res: index, %coord_conv: index, %has_cam: i1, %grid_w: index, %meta_buf: buffer, %cam_buf: buffer, %fine_coords: buffer, %shape_feats7: buffer, %tex_feats6: buffer, %out_ovoxel: buffer)
+
+command.def public @generate_pixal3d_mesh()
+  launch(%w_biref: buffer, %w_dino: buffer, %w_moge: buffer, %w_naf: buffer, %w_p3d: buffer, %w_ss_dec: buffer, %w_sh_dec: buffer, %w_tx_dec: buffer, %w_meta: buffer, %req_buf: buffer, %input_rgba: buffer, %output_ovoxel: buffer) {
+  %res_mode = config.get @t3d.res_mode : index
+  %steps = config.get @t3d.steps : index
+  %in_h = config.get @t3d.in_height : index
+  %in_w = config.get @t3d.in_width : index
+  %skip_bf_i = config.get @t3d.skip_birefnet : index
+  %fov_mdeg_i = config.get @t3d.fov_mdeg : index
+
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %c1029 = index.constant 1029 : index
+  %c1056 = index.constant 1056 : index
+  %c2048 = index.constant 2048 : index
+  %c4096 = index.constant 4096 : index
+  %c4101 = index.constant 4101 : index
+  %c4128 = index.constant 4128 : index
+  %c65536 = index.constant 65536 : index
+  %c4m = index.constant 4194304 : index
+  %c16m = index.constant 16777216 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %skip_bf = index.cmp ne, %skip_bf_i, %c0 : index
+  %is_1024 = index.cmp ne, %res_mode, %c0 : index
+  %use_fov_ov = index.cmp ne, %fov_mdeg_i, %c0 : index
+  %fov_m64 = index.cast %fov_mdeg_i : index to i64
+  %fov_mf = scalar.sitofp %fov_m64 : i64 to f32
+  %f0001 = scalar.constant 0.001 : f32
+  %override_fov = scalar.mulf %fov_mf, %f0001 : f32
+
+  %o64 = index.constant 64 : offset
+  %o128 = index.constant 128 : offset
+  %o4k = index.constant 4096 : offset
+  %o128k = index.constant 131072 : offset
+  %o256k = index.constant 262144 : offset
+  %o768k = index.constant 786432 : offset
+  %o1m = index.constant 1048576 : offset
+  %o2m = index.constant 2162688 : offset
+  %o3m = index.constant 3145728 : offset
+  %o4m = index.constant 4194304 : offset
+  %o4325k = index.constant 4325376 : offset
+  %o8m = index.constant 8388608 : offset
+  %o8454k = index.constant 8454144 : offset
+  %o12m = index.constant 12582912 : offset
+  %o16m = index.constant 16777216 : offset
+  %o16908k = index.constant 16908288 : offset
+  %o256m = index.constant 268435456 : offset
+  %o1g = index.constant 1073741824 : offset
+  %o_fc = index.constant 201326592 : offset
+  %o_sf = index.constant 469762048 : offset
+  %o_tf = index.constant 402653184 : offset
+
+  %meta_buf = buffer.alloca<global> align(256) %o128 : buffer
+  %cam_buf = buffer.alloca<global> align(256) %o64 : buffer
+  %alpha_1024 = buffer.alloca<global> align(256) %o4m : buffer
+  %img_512_01 = buffer.alloca<global> align(256) %o3m : buffer
+  %img_512_norm = buffer.alloca<global> align(256) %o3m : buffer
+  %img_1024_01 = buffer.alloca<global> align(256) %o12m : buffer
+  %img_1024_norm = buffer.alloca<global> align(256) %o12m : buffer
+
+  command.launch @t3d_stage0_preprocess[%in_h, %in_w, %skip_bf](%w_biref, %meta_buf, %input_rgba, %alpha_1024, %img_512_01, %img_512_norm, %img_1024_01, %img_1024_norm) : [index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %dino512_f32 = buffer.alloca<global> align(256) %o4325k : buffer
+  %dino512_bf16 = buffer.alloca<global> align(256) %o2m : buffer
+  command.launch @t3d_dinov3_encode_512(%w_dino, %img_512_norm, %dino512_f32, %dino512_bf16) : (buffer, buffer, buffer, buffer)
+
+  %dino1024_f32 = buffer.alloca<global> align(256) %o16908k : buffer
+  %dino1024_bf16 = buffer.alloca<global> align(256) %o8454k : buffer
+  scf.if %is_1024 {
+    command.launch @t3d_dinov3_encode_1024(%w_dino, %img_1024_norm, %dino1024_f32, %dino1024_bf16) : (buffer, buffer, buffer, buffer)
+  }
+
+  command.launch @p3d_moge_estimate_camera[%use_fov_ov, %override_fov](%w_moge, %img_512_norm, %cam_buf) : [i1, f32](buffer, buffer, buffer)
+
+  %hr512 = buffer.alloca<global> align(256) %o1g : buffer
+  command.launch @p3d_naf_upsample[%c512, %c512, %c32](%w_naf, %img_512_01, %dino512_f32, %hr512) : [index, index, index](buffer, buffer, buffer, buffer)
+
+  %z_ss = buffer.alloca<global> align(256) %o128k : buffer
+  %ss_logits = buffer.alloca<global> align(256) %o1m : buffer
+  %slat_coords = buffer.alloca<global> align(256) %o768k : buffer
+  %dummy_buf = buffer.alloca<global> align(256) %o4k : buffer
+  %proj_ss = buffer.alloca<global> align(256) %o8m : buffer
+  %proj_slat = buffer.alloca<global> align(256) %o256m : buffer
+
+  kernel.launch @p3d_proj_grid_sample[%c64](%c4096, %c16, %c512, %c32, %c512, %c64, %yes, %no, %c0, %no, %meta_buf, %cam_buf, %dummy_buf, %dino512_f32, %hr512, %proj_ss) : [index](index, index, index, index, index, index, i1, i1, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @p3d_sample_ss[%c4096, %c128, %c5, %c32, %c64, %no, %c0, %steps](%w_p3d, %req_buf, %meta_buf, %dummy_buf, %dino512_bf16, %proj_ss, %dummy_buf, %z_ss) : [index, index, index, index, index, i1, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  command.launch @t3d_ss_decode[%yes, %c65536, %c0](%w_ss_dec, %z_ss, %ss_logits, %slat_coords, %meta_buf) : [i1, index, index](buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_meta_copy(%c0, %c5, %meta_buf) : (index, index, buffer)
+
+  %sh_mean = command.parameter %w_meta, "shape_mean" : view<32xf32>
+  %sh_std = command.parameter %w_meta, "shape_std" : view<32xf32>
+  %tx_mean = command.parameter %w_meta, "tex_mean" : view<32xf32>
+  %tx_std = command.parameter %w_meta, "tex_std" : view<32xf32>
+
+  %sh_lat_norm = buffer.alloca<global> align(256) %o8m : buffer
+  %sh_lat_denorm = buffer.alloca<global> align(256) %o8m : buffer
+  %tx_lat_norm = buffer.alloca<global> align(256) %o8m : buffer
+  %tx_lat_denorm = buffer.alloca<global> align(256) %o8m : buffer
+  %sub0 = buffer.alloca<global> align(256) %o256k : buffer
+  %sub1 = buffer.alloca<global> align(256) %o1m : buffer
+  %sub2 = buffer.alloca<global> align(256) %o4m : buffer
+  %sub3 = buffer.alloca<global> align(256) %o16m : buffer
+  %fine_coords = buffer.alloca<global> align(256) %o_fc : buffer
+  %shape_feats7 = buffer.alloca<global> align(256) %o_sf : buffer
+  %tex_feats6 = buffer.alloca<global> align(256) %o_tf : buffer
+
+  kernel.launch @p3d_proj_grid_sample[%c512](%c65536, %c32, %c512, %c32, %c512, %c512, %no, %yes, %c0, %no, %meta_buf, %cam_buf, %slat_coords, %dino512_f32, %hr512, %proj_slat) : [index](index, index, index, index, index, index, i1, i1, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @p3d_sample_shape_512[%c65536, %c128, %c5, %c512, %c512, %yes, %c0, %steps](%w_p3d, %req_buf, %meta_buf, %slat_coords, %dino512_bf16, %proj_slat, %dummy_buf, %sh_lat_norm) : [index, index, index, index, index, i1, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @dit_slat_norm_32[%c512](%c65536, %c512, %c0, %no, %meta_buf, %sh_lat_norm, %sh_mean, %sh_std, %sh_lat_denorm) : [index](index, index, index, i1, buffer, buffer, view<32xf32>, view<32xf32>, buffer)
+
+  scf.if %is_1024 {
+    command.launch @t3d_shape_scvae_decode[%yes](%w_sh_dec, %meta_buf, %sh_lat_denorm, %slat_coords, %sub0, %sub1, %sub2, %sub3, %fine_coords, %shape_feats7) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @t3d_quantize_unique_64[%c16m, %c65536, %c4, %c0](%meta_buf, %fine_coords, %slat_coords) : [index, index, index, index](buffer, buffer, buffer)
+
+    %hr1024 = buffer.alloca<global> align(256) %o1g : buffer
+    command.launch @p3d_naf_upsample[%c1024, %c512, %c64](%w_naf, %img_1024_01, %dino1024_f32, %hr1024) : [index, index, index](buffer, buffer, buffer, buffer)
+    kernel.launch @p3d_proj_grid_sample[%c512](%c65536, %c64, %c1024, %c64, %c512, %c512, %no, %yes, %c0, %yes, %meta_buf, %cam_buf, %slat_coords, %dino1024_f32, %hr1024, %proj_slat) : [index](index, index, index, index, index, index, i1, i1, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+
+    command.launch @p3d_sample_shape_1024[%c65536, %c128, %c5, %c512, %c512, %yes, %c0, %steps](%w_p3d, %req_buf, %meta_buf, %slat_coords, %dino1024_bf16, %proj_slat, %dummy_buf, %sh_lat_norm) : [index, index, index, index, index, i1, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @dit_slat_norm_32[%c512](%c65536, %c512, %c0, %no, %meta_buf, %sh_lat_norm, %sh_mean, %sh_std, %sh_lat_denorm) : [index](index, index, index, i1, buffer, buffer, view<32xf32>, view<32xf32>, buffer)
+    command.launch @t3d_shape_scvae_decode[%no](%w_sh_dec, %meta_buf, %sh_lat_denorm, %slat_coords, %sub0, %sub1, %sub2, %sub3, %fine_coords, %shape_feats7) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+    %o4g = index.constant 4294967296 : offset
+    %hr1024_tx = buffer.alloca<global> align(256) %o4g : buffer
+    command.launch @p3d_naf_upsample[%c1024, %c1024, %c64](%w_naf, %img_1024_01, %dino1024_f32, %hr1024_tx) : [index, index, index](buffer, buffer, buffer, buffer)
+    kernel.launch @p3d_proj_grid_sample[%c512](%c65536, %c64, %c1024, %c64, %c1024, %c512, %no, %yes, %c0, %yes, %meta_buf, %cam_buf, %slat_coords, %dino1024_f32, %hr1024_tx, %proj_slat) : [index](index, index, index, index, index, index, i1, i1, index, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+
+    command.launch @p3d_sample_tex[%c65536, %c128, %c5, %c512, %c512, %yes, %c0, %steps](%w_p3d, %req_buf, %meta_buf, %slat_coords, %dino1024_bf16, %proj_slat, %sh_lat_norm, %tx_lat_norm) : [index, index, index, index, index, i1, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @dit_slat_norm_32[%c512](%c65536, %c512, %c0, %no, %meta_buf, %tx_lat_norm, %tx_mean, %tx_std, %tx_lat_denorm) : [index](index, index, index, i1, buffer, buffer, view<32xf32>, view<32xf32>, buffer)
+    command.launch @t3d_tex_scvae_decode[%no](%w_tx_dec, %meta_buf, %tx_lat_denorm, %slat_coords, %sub0, %sub1, %sub2, %sub3, %fine_coords, %tex_feats6) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+    kernel.launch @t3d_pack_ovoxel_output[%c2048](%c16m, %c1024, %c1, %yes, %c2048, %meta_buf, %cam_buf, %fine_coords, %shape_feats7, %tex_feats6, %output_ovoxel) : [index](index, index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    command.launch @t3d_shape_scvae_decode[%no](%w_sh_dec, %meta_buf, %sh_lat_denorm, %slat_coords, %sub0, %sub1, %sub2, %sub3, %fine_coords, %shape_feats7) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @p3d_retain_shape_1024(%w_p3d, %meta_buf) : (buffer, buffer)
+    command.launch @p3d_sample_tex[%c65536, %c128, %c5, %c512, %c512, %yes, %c0, %steps](%w_p3d, %req_buf, %meta_buf, %slat_coords, %dino512_bf16, %proj_slat, %sh_lat_norm, %tx_lat_norm) : [index, index, index, index, index, i1, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @dit_slat_norm_32[%c512](%c65536, %c512, %c0, %no, %meta_buf, %tx_lat_norm, %tx_mean, %tx_std, %tx_lat_denorm) : [index](index, index, index, i1, buffer, buffer, view<32xf32>, view<32xf32>, buffer)
+    command.launch @t3d_tex_scvae_decode[%no](%w_tx_dec, %meta_buf, %tx_lat_denorm, %slat_coords, %sub0, %sub1, %sub2, %sub3, %fine_coords, %tex_feats6) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+    kernel.launch @t3d_pack_ovoxel_output[%c1024](%c4m, %c512, %c1, %yes, %c1024, %meta_buf, %cam_buf, %fine_coords, %shape_feats7, %tex_feats6, %output_ovoxel) : [index](index, index, index, i1, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+
+  command.return
+}

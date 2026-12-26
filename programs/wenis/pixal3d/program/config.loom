@@ -1,0 +1,12 @@
+// Shared configuration declarations for TRELLIS.2-4B & Pixal3D native Loom 3D packages.
+// res_mode: 0 = 512 (32^3 SS -> 512^3 O-Voxel), 1 = 1024_cascade (default 1024)
+// steps: flow-matching Euler steps (default 12, range 1..50)
+// skip_birefnet: 0 = run BiRefNet foreground segmentation, 1 = use input RGBA alpha directly
+// fov_mdeg: 0 = auto MoGe estimation, >0 = manual vertical FOV in millidegrees (e.g. 40000 = 40.0 deg)
+
+config.decl @t3d.res_mode : %value: index where [range(%value, 0, 2)]
+config.decl @t3d.steps : %value: index where [range(%value, 1, 50)]
+config.decl @t3d.in_height : %value: index where [range(%value, 64, 4096)]
+config.decl @t3d.in_width : %value: index where [range(%value, 64, 4096)]
+config.decl @t3d.skip_birefnet : %value: index where [range(%value, 0, 1)]
+config.decl @t3d.fov_mdeg : %value: index where [range(%value, 0, 179000)]

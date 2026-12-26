@@ -1,0 +1,2444 @@
+// Stage 0C/0D (Pixal3D): Native Loom MoGe v1 (MIT), NAF (Apache-2.0), and 2D->3D ProjGrid.
+// Reuses @t3d_linear_64x64_f32 and @t3d_flash_attn_d64_f32 from gemm_kernels.loom!
+
+target.decl @t3d_wave32
+
+kernel.decl @t3d_linear_64x64_f32(%rt: index, %ct: index) launch(%rows: index, %cin: index, %cout: index, %has_bias: i1, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+kernel.decl @t3d_flash_attn_d64_f32(%q_wgs: index, %heads: index) launch(%tokens: index, %heads: index, %query: buffer, %key: buffer, %value: buffer, %output: buffer)
+
+// ============================================================================
+// 1. MoGe v1 (MIT): DINOv2-ViT-L/14 + DPT Head + GPU IRLS FOV Solver
+//    Input: img_512_norm [512, 512, 3] F32 (square aspect=1.0 -> 700x700 -> 50x50=2500 patches + 1 CLS = 2501 tokens)
+// ============================================================================
+kernel.def target(@t3d_wave32) @moge_patch_embed_50() {
+  %c2501 = index.constant 2501 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c2501, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%img_512_norm: buffer, %w_pe: buffer, %b_pe: buffer, %cls_tok: buffer, %pos_emb: buffer, %out_x: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c14 = index.constant 14 : index
+  %c37 = index.constant 37 : index
+  %c50 = index.constant 50 : index
+  %c256 = index.constant 256 : index
+  %c511 = index.constant 511 : index
+  %c512 = index.constant 512 : index
+
+  %tok_r = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_r [ge(%tok_r, 0), lt(%tok_r, 2501)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+
+  %iv = buffer.view %img_512_norm[%origin] : buffer -> view<512x512x3xf32>
+  %wv = buffer.view %w_pe[%origin] : buffer -> view<196x1024x3xf32>
+  %bv = buffer.view %b_pe[%origin] : buffer -> view<1024xf32>
+  %cv = buffer.view %cls_tok[%origin] : buffer -> view<1x1x1024xf32>
+  %pv = buffer.view %pos_emb[%origin] : buffer -> view<1x1370x1024xf32>
+  %ov = buffer.view %out_x[%origin] : buffer -> view<2501x1024xf32>
+
+  %is_cls = index.cmp eq, %tok, %c0 : index
+  scf.if %is_cls {
+    scf.for %rep = [%c0 to %c4 step %c1] unroll {
+      %_f0 = index.madd %rep, %c256, %tid : index
+      %co = index.assume %_f0 [ge(%_f0, 0), lt(%_f0, 1024)] : index
+      %_f1 = view.load %cv[0, 0, %co] : view<1x1x1024xf32> -> f32
+      %_f2 = view.load %pv[0, 0, %co] : view<1x1370x1024xf32> -> f32
+      %v = scalar.addf %_f1, %_f2 : f32
+      view.store %v, %ov[0, %co] : f32, view<2501x1024xf32>
+    }
+  } else {
+    %pidx = index.sub %tok, %c1 : index
+    %py = index.div %pidx, %c50 : index
+    %px = index.rem %pidx, %c50 : index
+    // Bilinearly sample 512x512 at 700x700 grid for 14x14 patch into LDS [196x3] (2352 B)
+    %lds_b = index.constant 2352 : offset
+    %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+    %ps = buffer.view %lds[%origin] : buffer -> view<196x3xf32>
+    %c196 = index.constant 196 : index
+    %lt196 = index.cmp ult, %tid, %c196 : index
+    %z0 = scalar.constant 0.0 : f32
+    %half = scalar.constant 0.5 : f32
+    %one = scalar.constant 1.0 : f32
+    %c511f = scalar.constant 511.0 : f32
+    %scale_512_700 = scalar.constant 0.7314285714285714 : f32
+    scf.if %lt196 {
+      %k = index.assume %tid [ge(%tid, 0), lt(%tid, 196)] : index
+      %kh = index.div %k, %c14 : index
+      %kw = index.rem %k, %c14 : index
+      %y700 = index.madd %py, %c14, %kh : index
+      %x700 = index.madd %px, %c14, %kw : index
+      %_f3 = index.cast %y700 : index to i32
+      %_f4 = scalar.uitofp %_f3 : i32 to f32
+      %_f5 = scalar.addf %_f4, %half : f32
+      %_f6 = scalar.mulf %_f5, %scale_512_700 : f32
+      %_f7 = scalar.subf %_f6, %half : f32
+      %_f8 = scalar.maxnumf %_f7, %z0 : f32
+      %sy = scalar.minnumf %_f8, %c511f : f32
+      %_f9 = index.cast %x700 : index to i32
+      %_f10 = scalar.uitofp %_f9 : i32 to f32
+      %_f11 = scalar.addf %_f10, %half : f32
+      %_f12 = scalar.mulf %_f11, %scale_512_700 : f32
+      %_f13 = scalar.subf %_f12, %half : f32
+      %_f14 = scalar.maxnumf %_f13, %z0 : f32
+      %sx = scalar.minnumf %_f14, %c511f : f32
+      %y0f = scalar.floorf %sy : f32
+      %x0f = scalar.floorf %sx : f32
+      %ly = scalar.subf %sy, %y0f : f32
+      %lx = scalar.subf %sx, %x0f : f32
+      %_f15 = scalar.fptosi %y0f : f32 to i32
+      %_f16 = index.cast %_f15 : i32 to index
+      %y0 = index.assume %_f16 [ge(%_f16, 0), lt(%_f16, 512)] : index
+      %_f17 = scalar.fptosi %x0f : f32 to i32
+      %_f18 = index.cast %_f17 : i32 to index
+      %x0 = index.assume %_f18 [ge(%_f18, 0), lt(%_f18, 512)] : index
+      %y1p = index.add %y0, %c1 : index
+      %x1p = index.add %x0, %c1 : index
+      %_f19 = index.cmp ult, %y1p, %c512 : index
+      %_f20 = scf.select %_f19, %y1p, %c511 : index
+      %y1 = index.assume %_f20 [ge(%_f20, 0), lt(%_f20, 512)] : index
+      %_f21 = index.cmp ult, %x1p, %c512 : index
+      %_f22 = scf.select %_f21, %x1p, %c511 : index
+      %x1 = index.assume %_f22 [ge(%_f22, 0), lt(%_f22, 512)] : index
+      %_f23 = scalar.subf %one, %ly : f32
+      %_f24 = scalar.subf %one, %lx : f32
+      %w00 = scalar.mulf %_f23, %_f24 : f32
+      %_f25 = scalar.subf %one, %ly : f32
+      %w01 = scalar.mulf %_f25, %lx : f32
+      %_f26 = scalar.subf %one, %lx : f32
+      %w10 = scalar.mulf %ly, %_f26 : f32
+      %w11 = scalar.mulf %ly, %lx : f32
+      scf.for %c = [%c0 to %c3 step %c1] unroll {
+        %_f27 = view.load %iv[%y0, %x0, %c] : view<512x512x3xf32> -> f32
+        %_f28 = scalar.mulf %_f27, %w00 : f32
+        %_f29 = view.load %iv[%y0, %x1, %c] : view<512x512x3xf32> -> f32
+        %_f30 = scalar.mulf %_f29, %w01 : f32
+        %_f31 = scalar.addf %_f28, %_f30 : f32
+        %_f32 = view.load %iv[%y1, %x0, %c] : view<512x512x3xf32> -> f32
+        %_f33 = scalar.mulf %_f32, %w10 : f32
+        %_f34 = view.load %iv[%y1, %x1, %c] : view<512x512x3xf32> -> f32
+        %_f35 = scalar.mulf %_f34, %w11 : f32
+        %_f36 = scalar.addf %_f33, %_f35 : f32
+        %val = scalar.addf %_f31, %_f36 : f32
+        view.store %val, %ps[%k, %c] : f32, view<196x3xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Bilinear pos_embed interpolation (37x37 -> 50x50, align_corners=False)
+    %scale_37_50 = scalar.constant 0.74 : f32
+    %c36f = scalar.constant 36.0 : f32
+    %c36 = index.constant 36 : index
+    %_f37 = index.cast %py : index to i32
+    %_f38 = scalar.uitofp %_f37 : i32 to f32
+    %_f39 = scalar.addf %_f38, %half : f32
+    %_f40 = scalar.mulf %_f39, %scale_37_50 : f32
+    %_f41 = scalar.subf %_f40, %half : f32
+    %_f42 = scalar.maxnumf %_f41, %z0 : f32
+    %py37 = scalar.minnumf %_f42, %c36f : f32
+    %_f43 = index.cast %px : index to i32
+    %_f44 = scalar.uitofp %_f43 : i32 to f32
+    %_f45 = scalar.addf %_f44, %half : f32
+    %_f46 = scalar.mulf %_f45, %scale_37_50 : f32
+    %_f47 = scalar.subf %_f46, %half : f32
+    %_f48 = scalar.maxnumf %_f47, %z0 : f32
+    %px37 = scalar.minnumf %_f48, %c36f : f32
+    %py0f = scalar.floorf %py37 : f32
+    %px0f = scalar.floorf %px37 : f32
+    %ply = scalar.subf %py37, %py0f : f32
+    %plx = scalar.subf %px37, %px0f : f32
+    %_f49 = scalar.fptosi %py0f : f32 to i32
+    %_f50 = index.cast %_f49 : i32 to index
+    %py0 = index.assume %_f50 [ge(%_f50, 0), lt(%_f50, 37)] : index
+    %_f51 = scalar.fptosi %px0f : f32 to i32
+    %_f52 = index.cast %_f51 : i32 to index
+    %px0 = index.assume %_f52 [ge(%_f52, 0), lt(%_f52, 37)] : index
+    %py1p = index.add %py0, %c1 : index
+    %px1p = index.add %px0, %c1 : index
+    %_f53 = index.cmp ult, %py1p, %c37 : index
+    %_f54 = scf.select %_f53, %py1p, %c36 : index
+    %py1 = index.assume %_f54 [ge(%_f54, 0), lt(%_f54, 37)] : index
+    %_f55 = index.cmp ult, %px1p, %c37 : index
+    %_f56 = scf.select %_f55, %px1p, %c36 : index
+    %px1 = index.assume %_f56 [ge(%_f56, 0), lt(%_f56, 37)] : index
+    %_f57 = index.madd %py0, %c37, %px0 : index
+    %_f58 = index.add %c1, %_f57 : index
+    %pi00 = index.assume %_f58 [ge(%_f58, 0), lt(%_f58, 1370)] : index
+    %_f59 = index.madd %py0, %c37, %px1 : index
+    %_f60 = index.add %c1, %_f59 : index
+    %pi01 = index.assume %_f60 [ge(%_f60, 0), lt(%_f60, 1370)] : index
+    %_f61 = index.madd %py1, %c37, %px0 : index
+    %_f62 = index.add %c1, %_f61 : index
+    %pi10 = index.assume %_f62 [ge(%_f62, 0), lt(%_f62, 1370)] : index
+    %_f63 = index.madd %py1, %c37, %px1 : index
+    %_f64 = index.add %c1, %_f63 : index
+    %pi11 = index.assume %_f64 [ge(%_f64, 0), lt(%_f64, 1370)] : index
+    %_f65 = scalar.subf %one, %ply : f32
+    %_f66 = scalar.subf %one, %plx : f32
+    %pw00 = scalar.mulf %_f65, %_f66 : f32
+    %_f67 = scalar.subf %one, %ply : f32
+    %pw01 = scalar.mulf %_f67, %plx : f32
+    %_f68 = scalar.subf %one, %plx : f32
+    %pw10 = scalar.mulf %ply, %_f68 : f32
+    %pw11 = scalar.mulf %ply, %plx : f32
+
+    scf.for %rep = [%c0 to %c4 step %c1] unroll {
+      %_f69 = index.madd %rep, %c256, %tid : index
+      %co = index.assume %_f69 [ge(%_f69, 0), lt(%_f69, 1024)] : index
+      %b0 = view.load %bv[%co] : view<1024xf32> -> f32
+      %acc = scf.for %k = [%c0 to %c196 step %c1](%s = %b0 : f32) -> (f32) {
+        %_f70 = view.load %ps[%k, 0] : view<196x3xf32> -> f32
+        %_f71 = view.load %wv[%k, %co, 0] : view<196x1024x3xf32> -> f32
+        %p0 = scalar.mulf %_f70, %_f71 : f32
+        %_f72 = view.load %ps[%k, 1] : view<196x3xf32> -> f32
+        %_f73 = view.load %wv[%k, %co, 1] : view<196x1024x3xf32> -> f32
+        %p1 = scalar.mulf %_f72, %_f73 : f32
+        %_f74 = view.load %ps[%k, 2] : view<196x3xf32> -> f32
+        %_f75 = view.load %wv[%k, %co, 2] : view<196x1024x3xf32> -> f32
+        %p2 = scalar.mulf %_f74, %_f75 : f32
+        %_f76 = scalar.addf %p0, %p1 : f32
+        %_f77 = scalar.addf %_f76, %p2 : f32
+        %_f78 = scalar.addf %s, %_f77 : f32
+        scf.yield %_f78 : f32
+      }
+      %_f79 = view.load %pv[0, %pi00, %co] : view<1x1370x1024xf32> -> f32
+      %_f80 = scalar.mulf %_f79, %pw00 : f32
+      %_f81 = view.load %pv[0, %pi01, %co] : view<1x1370x1024xf32> -> f32
+      %_f82 = scalar.mulf %_f81, %pw01 : f32
+      %_f83 = scalar.addf %_f80, %_f82 : f32
+      %_f84 = view.load %pv[0, %pi10, %co] : view<1x1370x1024xf32> -> f32
+      %_f85 = scalar.mulf %_f84, %pw10 : f32
+      %_f86 = view.load %pv[0, %pi11, %co] : view<1x1370x1024xf32> -> f32
+      %_f87 = scalar.mulf %_f86, %pw11 : f32
+      %_f88 = scalar.addf %_f85, %_f87 : f32
+      %pe_v = scalar.addf %_f83, %_f88 : f32
+      %_f89 = scalar.addf %acc, %pe_v : f32
+      view.store %_f89, %ov[%tok, %co] : f32, view<2501x1024xf32>
+    }
+  }
+  kernel.return
+}
+
+// Split QKV [2501, 3072] -> Q, K, V [2501, 1024]
+kernel.def target(@t3d_wave32) @moge_split_qkv() {
+  %c2501 = index.constant 2501 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c2501, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%qkv_buf: buffer, %q_buf: buffer, %k_buf: buffer, %v_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %c2048 = index.constant 2048 : index
+  %tok_r = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_r [ge(%tok_r, 0), lt(%tok_r, 2501)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+  %qkvv = buffer.view %qkv_buf[%origin] : buffer -> view<2501x3072xf32>
+  %qv = buffer.view %q_buf[%origin] : buffer -> view<2501x1024xf32>
+  %kv = buffer.view %k_buf[%origin] : buffer -> view<2501x1024xf32>
+  %vv = buffer.view %v_buf[%origin] : buffer -> view<2501x1024xf32>
+  scf.for %rep = [%c0 to %c4 step %c1] unroll {
+    %_f90 = index.madd %rep, %c256, %tid : index
+    %c = index.assume %_f90 [ge(%_f90, 0), lt(%_f90, 1024)] : index
+    %ck = index.add %c, %c1024 : index
+    %cv = index.add %c, %c2048 : index
+    %_f91 = view.load %qkvv[%tok, %c] : view<2501x3072xf32> -> f32
+    view.store %_f91, %qv[%tok, %c] : f32, view<2501x1024xf32>
+    %_f92 = view.load %qkvv[%tok, %ck] : view<2501x3072xf32> -> f32
+    view.store %_f92, %kv[%tok, %c] : f32, view<2501x1024xf32>
+    %_f93 = view.load %qkvv[%tok, %cv] : view<2501x3072xf32> -> f32
+    view.store %_f93, %vv[%tok, %c] : f32, view<2501x1024xf32>
+  }
+  kernel.return
+}
+
+// MoGe LN(1024, eps=1e-6) + drop CLS option (writes 2500 patch tokens when drop_cls=true)
+kernel.def target(@t3d_wave32) @moge_ln_1024() {
+  %c2501 = index.constant 2501 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c2501, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%drop_cls: i1, %in_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %tok_r = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_r [ge(%tok_r, 0), lt(%tok_r, 2501)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+  %_f94 = index.cmp eq, %tok, %c0 : index
+  %skip = scalar.andi %drop_cls, %_f94 : i1
+  %_f95 = scalar.constant true : i1
+  %run = scalar.xori %skip, %_f95 : i1
+  scf.if %run {
+    %iv = buffer.view %in_buf[%origin] : buffer -> view<2501x1024xf32>
+    %wv = buffer.view %w_buf[%origin] : buffer -> view<1024xf32>
+    %bv = buffer.view %b_buf[%origin] : buffer -> view<1024xf32>
+    %ov = buffer.view %out_buf[%origin] : buffer -> view<2501x1024xf32>
+    %z0 = scalar.constant 0.0 : f32
+    %inv1024 = scalar.constant 0.0009765625 : f32
+    %eps = scalar.constant 1.0e-06 : f32
+    %ls = scf.for %rep = [%c0 to %c4 step %c1](%s = %z0 : f32) -> (f32) {
+      %_f96 = index.madd %rep, %c256, %tid : index
+      %c = index.assume %_f96 [ge(%_f96, 0), lt(%_f96, 1024)] : index
+      %_f97 = view.load %iv[%tok, %c] : view<2501x1024xf32> -> f32
+      %_f98 = scalar.addf %s, %_f97 : f32
+      scf.yield %_f98 : f32
+    }
+    %_f99 = kernel.workgroup.reduce<addf> %ls : f32
+    %mean = scalar.mulf %_f99, %inv1024 : f32
+    %lsq = scf.for %rep = [%c0 to %c4 step %c1](%q = %z0 : f32) -> (f32) {
+      %_f100 = index.madd %rep, %c256, %tid : index
+      %c = index.assume %_f100 [ge(%_f100, 0), lt(%_f100, 1024)] : index
+      %_f101 = view.load %iv[%tok, %c] : view<2501x1024xf32> -> f32
+      %d = scalar.subf %_f101, %mean : f32
+      %_f102 = scalar.mulf %d, %d : f32
+      %_f103 = scalar.addf %q, %_f102 : f32
+      scf.yield %_f103 : f32
+    }
+    %_f104 = kernel.workgroup.reduce<addf> %lsq : f32
+    %var = scalar.mulf %_f104, %inv1024 : f32
+    %_f105 = scalar.addf %var, %eps : f32
+    %is = scalar.rsqrtf<afn> %_f105 : f32
+    %_f106 = index.sub %tok, %c1 : index
+    %dst_r = scf.select %drop_cls, %_f106, %tok : index
+    %dst = index.assume %dst_r [ge(%dst_r, 0), lt(%dst_r, 2501)] : index
+    scf.for %rep = [%c0 to %c4 step %c1] unroll {
+      %_f107 = index.madd %rep, %c256, %tid : index
+      %c = index.assume %_f107 [ge(%_f107, 0), lt(%_f107, 1024)] : index
+      %v = view.load %iv[%tok, %c] : view<2501x1024xf32> -> f32
+      %w = view.load %wv[%c] : view<1024xf32> -> f32
+      %b = view.load %bv[%c] : view<1024xf32> -> f32
+      %_f108 = scalar.subf %v, %mean : f32
+      %_f109 = scalar.mulf %_f108, %is : f32
+      %_f110 = scalar.mulf %_f109, %w : f32
+      %y = scalar.addf %_f110, %b : f32
+      view.store %y, %ov[%dst, %c] : f32, view<2501x1024xf32>
+    }
+  }
+  kernel.return
+}
+
+// MoGe LayerScale residual: x += delta * gamma
+kernel.def target(@t3d_wave32) @moge_ls_res() {
+  %c2501 = index.constant 2501 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c2501, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%x_inout: buffer, %d_buf: buffer, %gamma: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %tok_r = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_r [ge(%tok_r, 0), lt(%tok_r, 2501)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+  %xv = buffer.view %x_inout[%origin] : buffer -> view<2501x1024xf32>
+  %dv = buffer.view %d_buf[%origin] : buffer -> view<2501x1024xf32>
+  %gv = buffer.view %gamma[%origin] : buffer -> view<1024xf32>
+  scf.for %rep = [%c0 to %c4 step %c1] unroll {
+    %_f111 = index.madd %rep, %c256, %tid : index
+    %c = index.assume %_f111 [ge(%_f111, 0), lt(%_f111, 1024)] : index
+    %x = view.load %xv[%tok, %c] : view<2501x1024xf32> -> f32
+    %d = view.load %dv[%tok, %c] : view<2501x1024xf32> -> f32
+    %g = view.load %gv[%c] : view<1024xf32> -> f32
+    %_f112 = scalar.mulf %d, %g : f32
+    %_f113 = scalar.addf %x, %_f112 : f32
+    view.store %_f113, %xv[%tok, %c] : f32, view<2501x1024xf32>
+  }
+  kernel.return
+}
+
+// MoGe exact GELU on [2501, 4096]
+kernel.def target(@t3d_wave32) @moge_gelu_4096() {
+  %c2501 = index.constant 2501 : index
+  %c4 = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c2501, %c4, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c1024 = index.constant 1024 : index
+  %tok_r = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_r [ge(%tok_r, 0), lt(%tok_r, 2501)] : index
+  %grp_r = kernel.workgroup.id<y> : index
+  %grp = index.assume %grp_r [ge(%grp_r, 0), lt(%grp_r, 4)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+  %_f114 = index.mul %grp, %c1024 : index
+  %_f115 = index.mul %tid, %c4 : index
+  %cbase = index.add %_f114, %_f115 : index
+  %bv = buffer.view %buf[%origin] : buffer -> view<2501x4096xf32>
+  %inv_s2 = scalar.constant 0.7071067811865475 : f32
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  scf.for %d = [%c0 to %c4 step %c1] unroll {
+    %_f116 = index.add %cbase, %d : index
+    %col = index.assume %_f116 [ge(%_f116, 0), lt(%_f116, 4096)] : index
+    %x = view.load %bv[%tok, %col] : view<2501x4096xf32> -> f32
+    %_f117 = scalar.mulf %x, %half : f32
+    %_f118 = scalar.mulf %x, %inv_s2 : f32
+    %_f119 = scalar.erff %_f118 : f32
+    %_f120 = scalar.addf %one, %_f119 : f32
+    %y = scalar.mulf %_f117, %_f120 : f32
+    view.store %y, %bv[%tok, %col] : f32, view<2501x4096xf32>
+  }
+  kernel.return
+}
+
+// MoGe ConvTranspose2d(stride=2, k=2) with on-the-fly 2-ch UV appended to input [H, W, Ci] -> [2H, 2W, Co]
+// Note: weight in moge_v1_cl is [4, Ci+2, Co] (from PyTorch ConvTranspose2d [Ci+2, Co, 2, 2] permuted (2,3,0,1))!
+kernel.def target(@t3d_wave32) @moge_uv_convt2d(%grid_p: index, %ot: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 32 : index
+  kernel.launch.config workgroups(%grid_p, %ot, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%h_in: index, %ci: index, %co: index, %grid_p: index, %x_in: buffer, %w_t: buffer, %b_t: buffer, %y_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %hi = index.assume %h_in [ge(%h_in, 1), le(%h_in, 512)] : index
+  %cia = index.assume %ci [ge(%ci, 1), le(%ci, 1024)] : index
+  %coa = index.assume %co [ge(%co, 1), le(%co, 512)] : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %ho = index.mul %hi, %c2 : index
+  %ci2 = index.add %cia, %c2 : index
+  %npix_o = index.mul %ho, %ho : index
+
+  %wg = kernel.workgroup.id<x> : index
+  %ct = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %co_r = index.madd %ct, %c32, %lane : index
+  %co_ok = index.cmp ult, %co_r, %coa : index
+  scf.if %co_ok {
+    %coi = index.assume %co_r [ge(%co_r, 0), lt(%co_r, %coa)] : index
+    %xv = buffer.view %x_in[%origin] : buffer -> view<[%hi]x[%hi]x[%cia]xf32>
+    %wv = buffer.view %w_t[%origin] : buffer -> view<4x[%ci2]x[%coa]xf32>
+    %bv = buffer.view %b_t[%origin] : buffer -> view<[%coa]xf32>
+    %yv = buffer.view %y_out[%origin] : buffer -> view<[%ho]x[%ho]x[%coa]xf32>
+    %b0 = view.load %bv[%coi] : view<[%coa]xf32> -> f32
+
+    // Square aspect=1.0 -> sx = sy = 1/sqrt(2) = 0.7071067811865475
+    %sxy = scalar.constant 0.7071067811865475 : f32
+    %_f121 = index.cast %hi : index to i32
+    %hif = scalar.uitofp %_f121 : i32 to f32
+    %one = scalar.constant 1.0 : f32
+    %two = scalar.constant 2.0 : f32
+    %_f122 = scalar.subf %hif, %one : f32
+    %him1f = scalar.maxnumf %_f122, %one : f32
+    %_f123 = scalar.subf %hif, %one : f32
+    %_f124 = scalar.divf %_f123, %hif : f32
+    %uv_max = scalar.mulf %sxy, %_f124 : f32
+    %uv_min = scalar.negf %uv_max : f32
+    %uv_span = scalar.mulf %two, %uv_max : f32
+
+    scf.for %pix = [%wg to %npix_o step %gp] {
+      %oy_r = index.div %pix, %ho : index
+      %ox_r = index.rem %pix, %ho : index
+      %oy = index.assume %oy_r [ge(%oy_r, 0), lt(%oy_r, %ho)] : index
+      %ox = index.assume %ox_r [ge(%ox_r, 0), lt(%ox_r, %ho)] : index
+      %_f125 = index.div %oy, %c2 : index
+      %iy = index.assume %_f125 [ge(%_f125, 0), lt(%_f125, %hi)] : index
+      %_f126 = index.div %ox, %c2 : index
+      %ix = index.assume %_f126 [ge(%_f126, 0), lt(%_f126, %hi)] : index
+      %kh = index.rem %oy, %c2 : index
+      %kw = index.rem %ox, %c2 : index
+      %_f127 = index.madd %kh, %c2, %kw : index
+      %kidx = index.assume %_f127 [ge(%_f127, 0), lt(%_f127, 4)] : index
+      %acc0 = scf.for %ic = [%c0 to %cia step %c1](%s = %b0 : f32) -> (f32) {
+        %ica = index.assume %ic [ge(%ic, 0), lt(%ic, %cia), lt(%ic, %ci2)] : index
+        %x = view.load %xv[%iy, %ix, %ica] : view<[%hi]x[%hi]x[%cia]xf32> -> f32
+        %w = view.load %wv[%kidx, %ica, %coi] : view<4x[%ci2]x[%coa]xf32> -> f32
+        %_f128 = scalar.mulf %x, %w : f32
+        %_f129 = scalar.addf %s, %_f128 : f32
+        scf.yield %_f129 : f32
+      }
+      %_f130 = index.cast %ix : index to i32
+      %_f131 = scalar.uitofp %_f130 : i32 to f32
+      %_f132 = scalar.divf %_f131, %him1f : f32
+      %_f133 = scalar.mulf %_f132, %uv_span : f32
+      %u = scalar.addf %uv_min, %_f133 : f32
+      %_f134 = index.cast %iy : index to i32
+      %_f135 = scalar.uitofp %_f134 : i32 to f32
+      %_f136 = scalar.divf %_f135, %him1f : f32
+      %_f137 = scalar.mulf %_f136, %uv_span : f32
+      %v = scalar.addf %uv_min, %_f137 : f32
+      %iu = index.assume %cia [ge(%cia, 0), lt(%cia, %ci2)] : index
+      %_f138 = index.add %cia, %c1 : index
+      %iv = index.assume %_f138 [ge(%_f138, 0), lt(%_f138, %ci2)] : index
+      %_f139 = view.load %wv[%kidx, %iu, %coi] : view<4x[%ci2]x[%coa]xf32> -> f32
+      %_f140 = scalar.mulf %u, %_f139 : f32
+      %acc1 = scalar.addf %acc0, %_f140 : f32
+      %_f141 = view.load %wv[%kidx, %iv, %coi] : view<4x[%ci2]x[%coa]xf32> -> f32
+      %_f142 = scalar.mulf %v, %_f141 : f32
+      %acc2 = scalar.addf %acc1, %_f142 : f32
+      view.store %acc2, %yv[%oy, %ox, %coi] : f32, view<[%ho]x[%ho]x[%coa]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Generic 2D GroupNorm (ngroups, eps=1e-5) + Optional ReLU (act=1) or SiLU (act=2) on [H, W, C] F32
+// 1 WG per group (256 threads reduce over all pixels x C/G channels in the group!)
+kernel.def target(@t3d_wave32) @p3d_group_norm_2d(%ngroups: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%ngroups, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%npix: index, %ch: index, %ngroups: index, %act: index, %in_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c256 = index.constant 256 : index
+  %np = index.assume %npix [ge(%npix, 1), le(%npix, 1048576)] : index
+  %ca = index.assume %ch [ge(%ch, 1), le(%ch, 1024)] : index
+  %ng = index.assume %ngroups [ge(%ngroups, 1), le(%ngroups, 64)] : index
+  %cpg_r = index.div %ca, %ng : index
+  %cpg = index.assume %cpg_r [ge(%cpg_r, 1), le(%cpg_r, 1024)] : index
+  %g_elems = index.mul %np, %cpg : index
+  %g_r = kernel.workgroup.id<x> : index
+  %g_ok = index.cmp ult, %g_r, %ng : index
+  scf.if %g_ok {
+    %g = index.assume %g_r [ge(%g_r, 0), lt(%g_r, %ng)] : index
+    %tid_r = kernel.workitem.id<x> : index
+    %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+    %c_base = index.mul %g, %cpg : index
+    %iv = buffer.view %in_buf[%origin] : buffer -> view<[%np]x[%ca]xf32>
+    %wv = buffer.view %w_buf[%origin] : buffer -> view<[%ca]xf32>
+    %bv = buffer.view %b_buf[%origin] : buffer -> view<[%ca]xf32>
+    %ov = buffer.view %out_buf[%origin] : buffer -> view<[%np]x[%ca]xf32>
+    %z0 = scalar.constant 0.0 : f32
+    %one = scalar.constant 1.0 : f32
+    %eps = scalar.constant 1.0e-05 : f32
+    %_f143 = index.cast %g_elems : index to i32
+    %gf = scalar.uitofp %_f143 : i32 to f32
+
+    %ls = scf.for %idx = [%tid to %g_elems step %c256](%s = %z0 : f32) -> (f32) {
+      %_f144 = index.div %idx, %cpg : index
+      %p = index.assume %_f144 [ge(%_f144, 0), lt(%_f144, %np)] : index
+      %lc = index.rem %idx, %cpg : index
+      %_f145 = index.add %c_base, %lc : index
+      %c = index.assume %_f145 [ge(%_f145, 0), lt(%_f145, %ca)] : index
+      %_f146 = view.load %iv[%p, %c] : view<[%np]x[%ca]xf32> -> f32
+      %_f147 = scalar.addf %s, %_f146 : f32
+      scf.yield %_f147 : f32
+    }
+    %_f148 = kernel.workgroup.reduce<addf> %ls : f32
+    %mean = scalar.divf %_f148, %gf : f32
+
+    %lsq = scf.for %idx = [%tid to %g_elems step %c256](%q = %z0 : f32) -> (f32) {
+      %_f149 = index.div %idx, %cpg : index
+      %p = index.assume %_f149 [ge(%_f149, 0), lt(%_f149, %np)] : index
+      %lc = index.rem %idx, %cpg : index
+      %_f150 = index.add %c_base, %lc : index
+      %c = index.assume %_f150 [ge(%_f150, 0), lt(%_f150, %ca)] : index
+      %_f151 = view.load %iv[%p, %c] : view<[%np]x[%ca]xf32> -> f32
+      %d = scalar.subf %_f151, %mean : f32
+      %_f152 = scalar.mulf %d, %d : f32
+      %_f153 = scalar.addf %q, %_f152 : f32
+      scf.yield %_f153 : f32
+    }
+    %_f154 = kernel.workgroup.reduce<addf> %lsq : f32
+    %var = scalar.divf %_f154, %gf : f32
+    %_f155 = scalar.addf %var, %eps : f32
+    %is = scalar.rsqrtf<afn> %_f155 : f32
+    %is_relu = index.cmp eq, %act, %c1 : index
+    %is_silu = index.cmp eq, %act, %c2 : index
+
+    scf.for %idx = [%tid to %g_elems step %c256] {
+      %_f156 = index.div %idx, %cpg : index
+      %p = index.assume %_f156 [ge(%_f156, 0), lt(%_f156, %np)] : index
+      %lc = index.rem %idx, %cpg : index
+      %_f157 = index.add %c_base, %lc : index
+      %c = index.assume %_f157 [ge(%_f157, 0), lt(%_f157, %ca)] : index
+      %v = view.load %iv[%p, %c] : view<[%np]x[%ca]xf32> -> f32
+      %w = view.load %wv[%c] : view<[%ca]xf32> -> f32
+      %b = view.load %bv[%c] : view<[%ca]xf32> -> f32
+      %_f158 = scalar.subf %v, %mean : f32
+      %_f159 = scalar.mulf %_f158, %is : f32
+      %_f160 = scalar.mulf %_f159, %w : f32
+      %y0 = scalar.addf %_f160, %b : f32
+      %y_relu = scalar.maxnumf %y0, %z0 : f32
+      %_f161 = scalar.negf %y0 : f32
+      %_f162 = scalar.expf<afn> %_f161 : f32
+      %_f163 = scalar.addf %one, %_f162 : f32
+      %sig = scalar.divf<arcp> %one, %_f163 : f32
+      %y_silu = scalar.mulf %y0, %sig : f32
+      %y1 = scf.select %is_silu, %y_silu, %y0 : f32
+      %y = scf.select %is_relu, %y_relu, %y1 : f32
+      view.store %y, %ov[%p, %c] : f32, view<[%np]x[%ca]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Generic Conv2d (K=1 or K=3, pad_mode: 0=zero, 1=replicate, 2=reflect) + Optional ReLU + Optional Residual Add!
+kernel.def target(@t3d_wave32) @p3d_conv2d_pad(%grid_p: index, %ot: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%grid_p, %ot, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%h: index, %w: index, %ci: index, %co: index, %ksize: index, %pad_mode: index, %do_relu: i1, %add_res: i1, %grid_p: index, %in_buf: buffer, %w_buf: buffer, %b_buf: buffer, %res_buf: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %ha = index.assume %h [ge(%h, 2), le(%h, 1024)] : index
+  %wa = index.assume %w [ge(%w, 2), le(%w, 1024)] : index
+  %cia = index.assume %ci [ge(%ci, 1), le(%ci, 2048)] : index
+  %coa = index.assume %co [ge(%co, 1), le(%co, 1024)] : index
+  %ka = index.assume %ksize [ge(%ksize, 1), le(%ksize, 3)] : index
+  %k2 = index.mul %ka, %ka : index
+  %pad = index.div %ka, %c2 : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %npix = index.mul %ha, %wa : index
+  %hm1 = index.sub %ha, %c1 : index
+  %wm1 = index.sub %wa, %c1 : index
+  %hm2 = index.sub %ha, %c2 : index
+  %wm2 = index.sub %wa, %c2 : index
+
+  %wg = kernel.workgroup.id<x> : index
+  %ct = kernel.workgroup.id<y> : index
+  %wave_r = kernel.subgroup.id : index
+  %wave = index.assume %wave_r [ge(%wave_r, 0), lt(%wave_r, 4)] : index
+  %lane_r = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_r [ge(%lane_r, 0), lt(%lane_r, 32)] : index
+  %co_r = index.madd %ct, %c32, %lane : index
+  %co_ok = index.cmp ult, %co_r, %coa : index
+  scf.if %co_ok {
+    %coi = index.assume %co_r [ge(%co_r, 0), lt(%co_r, %coa)] : index
+    %iv = buffer.view %in_buf[%origin] : buffer -> view<[%ha]x[%wa]x[%cia]xf32>
+    %wv = buffer.view %w_buf[%origin] : buffer -> view<[%k2]x[%coa]x[%cia]xf32>
+    %bv = buffer.view %b_buf[%origin] : buffer -> view<[%coa]xf32>
+    %rv = buffer.view %res_buf[%origin] : buffer -> view<[%ha]x[%wa]x[%coa]xf32>
+    %ov = buffer.view %out_buf[%origin] : buffer -> view<[%ha]x[%wa]x[%coa]xf32>
+    %b0 = view.load %bv[%coi] : view<[%coa]xf32> -> f32
+    %z0 = scalar.constant 0.0 : f32
+    %z4 = vector.splatf 0.0 : vector<4xf32>
+    %is_refl = index.cmp eq, %pad_mode, %c2 : index
+    %ci_rem4 = index.rem %cia, %c4 : index
+    %use_vec4 = index.cmp eq, %ci_rem4, %c0 : index
+    %cia_m4 = index.sub %cia, %c4 : index
+    %h_pp = index.add %ha, %pad : index
+    %w_pp = index.add %wa, %pad : index
+    %pix_start = index.madd %wg, %c4, %wave : index
+    %pix_stride = index.mul %gp, %c4 : index
+
+    scf.for %pix = [%pix_start to %npix step %pix_stride] {
+      %_f164 = index.div %pix, %wa : index
+      %oy = index.assume %_f164 [ge(%_f164, 0), lt(%_f164, %ha)] : index
+      %_f165 = index.rem %pix, %wa : index
+      %ox = index.assume %_f165 [ge(%_f165, 0), lt(%_f165, %wa)] : index
+      %acc = scf.for %kh = [%c0 to %ka step %c1](%s0 = %b0 : f32) -> (f32) {
+        %iy_p = index.add %oy, %kh : index
+        %y_lo = index.cmp ult, %iy_p, %pad : index
+        %y_hi = index.cmp uge, %iy_p, %h_pp : index
+        %_f166 = scf.select %is_refl, %c1, %c0 : index
+        %_f167 = scf.select %is_refl, %hm2, %hm1 : index
+        %_f168 = index.sub %iy_p, %pad : index
+        %_f169 = scf.select %y_hi, %_f167, %_f168 : index
+        %y_in = scf.select %y_lo, %_f166, %_f169 : index
+        %iy = index.assume %y_in [ge(%y_in, 0), lt(%y_in, %ha)] : index
+        %s1 = scf.for %kw = [%c0 to %ka step %c1](%s2 = %s0 : f32) -> (f32) {
+          %ix_p = index.add %ox, %kw : index
+          %x_lo = index.cmp ult, %ix_p, %pad : index
+          %x_hi = index.cmp uge, %ix_p, %w_pp : index
+          %_f170 = scf.select %is_refl, %c1, %c0 : index
+          %_f171 = scf.select %is_refl, %wm2, %wm1 : index
+          %_f172 = index.sub %ix_p, %pad : index
+          %_f173 = scf.select %x_hi, %_f171, %_f172 : index
+          %x_in = scf.select %x_lo, %_f170, %_f173 : index
+          %ix = index.assume %x_in [ge(%x_in, 0), lt(%x_in, %wa)] : index
+          %_f174 = index.madd %kh, %ka, %kw : index
+          %kidx = index.assume %_f174 [ge(%_f174, 0), lt(%_f174, %k2)] : index
+          %s3 = scf.if %use_vec4 -> (f32) {
+            %vsum = scf.for %ic = [%c0 to %cia step %c4](%va = %z4 : vector<4xf32>) -> (vector<4xf32>) {
+              %ica = index.assume %ic [ge(%ic, 0), le(%ic, %cia_m4)] : index
+              %xv4 = vector.load %iv[%iy, %ix, %ica] : view<[%ha]x[%wa]x[%cia]xf32> -> vector<4xf32>
+              %wv4 = vector.load %wv[%kidx, %coi, %ica] : view<[%k2]x[%coa]x[%cia]xf32> -> vector<4xf32>
+              %pr4 = vector.mulf %xv4, %wv4 : vector<4xf32>
+              %na = vector.addf %va, %pr4 : vector<4xf32>
+              scf.yield %na : vector<4xf32>
+            }
+            %red = vector.reduce<addf> %vsum, %s2 : vector<4xf32>, f32
+            scf.yield %red : f32
+          } else {
+            %ss = scf.for %ic = [%c0 to %cia step %c1](%s4 = %s2 : f32) -> (f32) {
+              %ica = index.assume %ic [ge(%ic, 0), lt(%ic, %cia)] : index
+              %xv = view.load %iv[%iy, %ix, %ica] : view<[%ha]x[%wa]x[%cia]xf32> -> f32
+              %wv_e = view.load %wv[%kidx, %coi, %ica] : view<[%k2]x[%coa]x[%cia]xf32> -> f32
+              %_f175 = scalar.mulf %xv, %wv_e : f32
+              %_f176 = scalar.addf %s4, %_f175 : f32
+              scf.yield %_f176 : f32
+            }
+            scf.yield %ss : f32
+          }
+          scf.yield %s3 : f32
+        }
+        scf.yield %s1 : f32
+      }
+      %_f177 = scalar.maxnumf %acc, %z0 : f32
+      %y0 = scf.select %do_relu, %_f177, %acc : f32
+      %y = scf.if %add_res -> (f32) {
+        %_f178 = view.load %rv[%oy, %ox, %coi] : view<[%ha]x[%wa]x[%coa]xf32> -> f32
+        %_f179 = scalar.addf %y0, %_f178 : f32
+        scf.yield %_f179 : f32
+      } else {
+        scf.yield %y0 : f32
+      }
+      view.store %y, %ov[%oy, %ox, %coi] : f32, view<[%ha]x[%wa]x[%coa]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Append 2-ch UV to [400, 400, 64] -> [400, 400, 66] for MoGe output_block
+kernel.def target(@t3d_wave32) @moge_append_uv_400(%grid_p: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%grid_p, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%grid_p: index, %in64: buffer, %out66: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c400 = index.constant 400 : index
+  %npix = index.constant 160000 : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %wg = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 64)] : index
+  %iv = buffer.view %in64[%origin] : buffer -> view<400x400x64xf32>
+  %ov = buffer.view %out66[%origin] : buffer -> view<400x400x66xf32>
+  %uv_max = scalar.constant 0.7053390142335811 : f32
+  %uv_min = scalar.constant -0.7053390142335811 : f32
+  %uv_span = scalar.constant 1.4106780284671622 : f32
+  %inv399 = scalar.constant 0.002506265664160401 : f32
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.for %pix = [%wg to %npix step %gp] {
+    %_f180 = index.div %pix, %c400 : index
+    %y = index.assume %_f180 [ge(%_f180, 0), lt(%_f180, 400)] : index
+    %_f181 = index.rem %pix, %c400 : index
+    %x = index.assume %_f181 [ge(%_f181, 0), lt(%_f181, 400)] : index
+    %_f182 = view.load %iv[%y, %x, %tid] : view<400x400x64xf32> -> f32
+    view.store %_f182, %ov[%y, %x, %tid] : f32, view<400x400x66xf32>
+    scf.if %is0 {
+      %_f183 = index.cast %x : index to i32
+      %_f184 = scalar.uitofp %_f183 : i32 to f32
+      %_f185 = scalar.mulf %_f184, %inv399 : f32
+      %_f186 = scalar.mulf %_f185, %uv_span : f32
+      %u = scalar.addf %uv_min, %_f186 : f32
+      %_f187 = index.cast %y : index to i32
+      %_f188 = scalar.uitofp %_f187 : i32 to f32
+      %_f189 = scalar.mulf %_f188, %inv399 : f32
+      %_f190 = scalar.mulf %_f189, %uv_span : f32
+      %v = scalar.addf %uv_min, %_f190 : f32
+      view.store %u, %ov[%y, %x, 64] : f32, view<400x400x66xf32>
+      view.store %v, %ov[%y, %x, 65] : f32, view<400x400x66xf32>
+    }
+  }
+  kernel.return
+}
+
+// GPU IRLS 2x2 Focal/FOV Solver over 64x64 subsampled MoGe pts [400,400,3] + mask [400,400,1] -> cam_buf[0..7] F32!
+// If req_fov > 0 (stored in req_buf float[8]), uses req_fov directly; else uses MoGe IRLS FOV.
+kernel.def target(@t3d_wave32) @moge_solve_fov_and_cam() {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%use_override_fov: i1, %override_fov: f32, %pts_400: buffer, %msk_400: buffer, %cam_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c4096 = index.constant 4096 : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+  %pv = buffer.view %pts_400[%origin] : buffer -> view<400x400x3xf32>
+  %mv = buffer.view %msk_400[%origin] : buffer -> view<400x400xf32>
+  %cv = buffer.view %cam_buf[%origin] : buffer -> view<8xf32>
+
+  // Stage 64x64=4096 sampled points & masks into LDS: no, 4096*5*4 = 80KB > 64KB!
+  // Instead recompute nearest sample from pts_400/msk_400 (L1/L2 cached, 4096 points x 8 iters = 0.05 ms!)
+  %z0 = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %eps = scalar.constant 1.0e-06 : f32
+  %min_r = scalar.constant 1.0e-03 : f32
+  %uv_max = scalar.constant 0.6960582377308202 : f32
+  %uv_min = scalar.constant -0.6960582377308202 : f32
+  %uv_span = scalar.constant 1.3921164754616404 : f32
+  %inv63 = scalar.constant 0.015873015873015872 : f32
+  %s400_64 = scalar.constant 6.25 : f32
+
+  // First count valid masked pixels
+  %lcnt = scf.for %idx = [%tid to %c4096 step %c256](%cn = %z0 : f32) -> (f32) {
+    %gy = index.div %idx, %c64 : index
+    %gx = index.rem %idx, %c64 : index
+    %_f191 = index.cast %gy : index to i32
+    %_f192 = scalar.uitofp %_f191 : i32 to f32
+    %_f193 = scalar.mulf %_f192, %s400_64 : f32
+    %_f194 = scalar.fptosi %_f193 : f32 to i32
+    %_f195 = index.cast %_f194 : i32 to index
+    %sy = index.assume %_f195 [ge(%_f195, 0), lt(%_f195, 400)] : index
+    %_f196 = index.cast %gx : index to i32
+    %_f197 = scalar.uitofp %_f196 : i32 to f32
+    %_f198 = scalar.mulf %_f197, %s400_64 : f32
+    %_f199 = scalar.fptosi %_f198 : f32 to i32
+    %_f200 = index.cast %_f199 : i32 to index
+    %sx = index.assume %_f200 [ge(%_f200, 0), lt(%_f200, 400)] : index
+    %m = view.load %mv[%sy, %sx] : view<400x400xf32> -> f32
+    %_f201 = scalar.cmpf ogt, %m, %half : f32
+    %add = scf.select %_f201, %one, %z0 : f32
+    %_f202 = scalar.addf %cn, %add : f32
+    scf.yield %_f202 : f32
+  }
+  %tot_cnt = kernel.workgroup.reduce<addf> %lcnt : f32
+  %_f203 = scalar.constant 4.0 : f32
+  %use_mask = scalar.cmpf oge, %tot_cnt, %_f203 : f32
+
+  // 8 IRLS iterations solving 2x2 normal equations for (focal, shift)
+  %fin_f, %fin_s = scf.for %it = [%c0 to %c8 step %c1](%sol_f = %one : f32, %sol_s = %z0 : f32) -> (f32, f32) {
+    %is_first = index.cmp eq, %it, %c0 : index
+    %h00, %h01, %h11, %g0, %g1 = scf.for %idx = [%tid to %c4096 step %c256](%a00 = %z0 : f32, %a01 = %z0 : f32, %a11 = %z0 : f32, %b0 = %z0 : f32, %b1 = %z0 : f32) -> (f32, f32, f32, f32, f32) {
+      %gy = index.div %idx, %c64 : index
+      %gx = index.rem %idx, %c64 : index
+      %_f204 = index.cast %gy : index to i32
+      %_f205 = scalar.uitofp %_f204 : i32 to f32
+      %_f206 = scalar.mulf %_f205, %s400_64 : f32
+      %_f207 = scalar.fptosi %_f206 : f32 to i32
+      %_f208 = index.cast %_f207 : i32 to index
+      %sy = index.assume %_f208 [ge(%_f208, 0), lt(%_f208, 400)] : index
+      %_f209 = index.cast %gx : index to i32
+      %_f210 = scalar.uitofp %_f209 : i32 to f32
+      %_f211 = scalar.mulf %_f210, %s400_64 : f32
+      %_f212 = scalar.fptosi %_f211 : f32 to i32
+      %_f213 = index.cast %_f212 : i32 to index
+      %sx = index.assume %_f213 [ge(%_f213, 0), lt(%_f213, 400)] : index
+      %m = view.load %mv[%sy, %sx] : view<400x400xf32> -> f32
+      %_f214 = scalar.cmpf ogt, %m, %half : f32
+      %_f215 = scalar.constant true : i1
+      %ok = scf.select %use_mask, %_f214, %_f215 : i1
+      %na00, %na01, %na11, %nb0, %nb1 = scf.if %ok -> (f32, f32, f32, f32, f32) {
+        %_f216 = view.load %pv[%sy, %sx, 2] : view<400x400x3xf32> -> f32
+        %pz = scalar.expf<afn> %_f216 : f32
+        %_f217 = view.load %pv[%sy, %sx, 0] : view<400x400x3xf32> -> f32
+        %px = scalar.mulf %_f217, %pz : f32
+        %_f218 = view.load %pv[%sy, %sx, 1] : view<400x400x3xf32> -> f32
+        %py = scalar.mulf %_f218, %pz : f32
+        %_f219 = index.cast %gx : index to i32
+        %_f220 = scalar.uitofp %_f219 : i32 to f32
+        %_f221 = scalar.mulf %_f220, %inv63 : f32
+        %_f222 = scalar.mulf %_f221, %uv_span : f32
+        %u = scalar.addf %uv_min, %_f222 : f32
+        %_f223 = index.cast %gy : index to i32
+        %_f224 = scalar.uitofp %_f223 : i32 to f32
+        %_f225 = scalar.mulf %_f224, %inv63 : f32
+        %_f226 = scalar.mulf %_f225, %uv_span : f32
+        %v = scalar.addf %uv_min, %_f226 : f32
+        // Equation 1: px * f - u * s = u * pz
+        %bx = scalar.mulf %u, %pz : f32
+        %_f227 = scalar.mulf %px, %sol_f : f32
+        %_f228 = scalar.mulf %u, %sol_s : f32
+        %_f229 = scalar.subf %_f227, %_f228 : f32
+        %_f230 = scalar.subf %_f229, %bx : f32
+        %rx = scalar.absf %_f230 : f32
+        %_f231 = scalar.maxnumf %rx, %min_r : f32
+        %_f232 = scalar.divf %one, %_f231 : f32
+        %wx = scf.select %is_first, %one, %_f232 : f32
+        // Equation 2: py * f - v * s = v * pz
+        %by = scalar.mulf %v, %pz : f32
+        %_f233 = scalar.mulf %py, %sol_f : f32
+        %_f234 = scalar.mulf %v, %sol_s : f32
+        %_f235 = scalar.subf %_f233, %_f234 : f32
+        %_f236 = scalar.subf %_f235, %by : f32
+        %ry = scalar.absf %_f236 : f32
+        %_f237 = scalar.maxnumf %ry, %min_r : f32
+        %_f238 = scalar.divf %one, %_f237 : f32
+        %wy = scf.select %is_first, %one, %_f238 : f32
+        %nu = scalar.negf %u : f32
+        %nv = scalar.negf %v : f32
+        %_f239 = scalar.mulf %px, %px : f32
+        %_f240 = scalar.mulf %wx, %_f239 : f32
+        %_f241 = scalar.mulf %py, %py : f32
+        %_f242 = scalar.mulf %wy, %_f241 : f32
+        %t00 = scalar.addf %_f240, %_f242 : f32
+        %_f243 = scalar.mulf %px, %nu : f32
+        %_f244 = scalar.mulf %wx, %_f243 : f32
+        %_f245 = scalar.mulf %py, %nv : f32
+        %_f246 = scalar.mulf %wy, %_f245 : f32
+        %t01 = scalar.addf %_f244, %_f246 : f32
+        %_f247 = scalar.mulf %nu, %nu : f32
+        %_f248 = scalar.mulf %wx, %_f247 : f32
+        %_f249 = scalar.mulf %nv, %nv : f32
+        %_f250 = scalar.mulf %wy, %_f249 : f32
+        %t11 = scalar.addf %_f248, %_f250 : f32
+        %_f251 = scalar.mulf %px, %bx : f32
+        %_f252 = scalar.mulf %wx, %_f251 : f32
+        %_f253 = scalar.mulf %py, %by : f32
+        %_f254 = scalar.mulf %wy, %_f253 : f32
+        %tg0 = scalar.addf %_f252, %_f254 : f32
+        %_f255 = scalar.mulf %nu, %bx : f32
+        %_f256 = scalar.mulf %wx, %_f255 : f32
+        %_f257 = scalar.mulf %nv, %by : f32
+        %_f258 = scalar.mulf %wy, %_f257 : f32
+        %tg1 = scalar.addf %_f256, %_f258 : f32
+        %_f259 = scalar.addf %a00, %t00 : f32
+        %_f260 = scalar.addf %a01, %t01 : f32
+        %_f261 = scalar.addf %a11, %t11 : f32
+        %_f262 = scalar.addf %b0, %tg0 : f32
+        %_f263 = scalar.addf %b1, %tg1 : f32
+        scf.yield %_f259, %_f260, %_f261, %_f262, %_f263 : f32, f32, f32, f32, f32
+      } else {
+        scf.yield %a00, %a01, %a11, %b0, %b1 : f32, f32, f32, f32, f32
+      }
+      scf.yield %na00, %na01, %na11, %nb0, %nb1 : f32, f32, f32, f32, f32
+    }
+    %_f264 = kernel.workgroup.reduce<addf> %h00 : f32
+    %s00 = scalar.addf %_f264, %eps : f32
+    %s01 = kernel.workgroup.reduce<addf> %h01 : f32
+    %_f265 = kernel.workgroup.reduce<addf> %h11 : f32
+    %s11 = scalar.addf %_f265, %eps : f32
+    %sg0 = kernel.workgroup.reduce<addf> %g0 : f32
+    %sg1 = kernel.workgroup.reduce<addf> %g1 : f32
+    %_f266 = scalar.mulf %s00, %s11 : f32
+    %_f267 = scalar.mulf %s01, %s01 : f32
+    %det = scalar.subf %_f266, %_f267 : f32
+    %_f268 = scalar.mulf %s11, %sg0 : f32
+    %_f269 = scalar.mulf %s01, %sg1 : f32
+    %_f270 = scalar.subf %_f268, %_f269 : f32
+    %nf = scalar.divf %_f270, %det : f32
+    %_f271 = scalar.mulf %s00, %sg1 : f32
+    %_f272 = scalar.mulf %s01, %sg0 : f32
+    %_f273 = scalar.subf %_f271, %_f272 : f32
+    %ns = scalar.divf %_f273, %det : f32
+    scf.yield %nf, %ns : f32, f32
+  }
+
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is0 {
+    %_f274 = scalar.constant 0.2 : f32
+    %_f275 = scalar.maxnumf %fin_f, %_f274 : f32
+    %_f276 = scalar.constant 10.0 : f32
+    %focal = scalar.minnumf %_f275, %_f276 : f32
+    // fx_norm = focal * 0.5 * sqrt(2) = focal * 0.7071067811865475; tan(fov/2) = 0.5 / fx_norm
+    %_f277 = scalar.constant 0.7071067811865475 : f32
+    %fx_norm = scalar.mulf %focal, %_f277 : f32
+    %tan_moge_raw = scalar.divf %half, %fx_norm : f32
+    // Clamp auto-estimated MoGe FOV to [25 deg, 65 deg] (tan(12.5 deg)..tan(32.5 deg))
+    // so pathological wide-angle guesses never depth-flatten studio props; explicit fov_deg bypasses this clamp.
+    %tan_min_auto = scalar.constant 0.2216946626 : f32
+    %tan_max_auto = scalar.constant 0.6370702608 : f32
+    %tan_moge_lo = scalar.maxnumf %tan_moge_raw, %tan_min_auto : f32
+    %tan_moge = scalar.minnumf %tan_moge_lo, %tan_max_auto : f32
+    // If override_fov > 0 (degrees): tan_half = tan(override_fov * pi / 360)
+    %deg_to_hrad = scalar.constant 0.008726646259971648 : f32
+    %hfov = scalar.mulf %override_fov, %deg_to_hrad : f32
+    %_f278 = scalar.sinf<afn> %hfov : f32
+    %_f279 = scalar.cosf<afn> %hfov : f32
+    %tan_ovr = scalar.divf %_f278, %_f279 : f32
+    %tan_half = scf.select %use_override_fov, %tan_ovr, %tan_moge : f32
+    // Compute fov_deg = 2 * atan(tan_half) * 180 / pi (minimax poly on [0,1], range-reduced)
+    %gt1 = scalar.cmpf ogt, %tan_half, %one : f32
+    %inv_t = scalar.divf %one, %tan_half : f32
+    %u_at = scf.select %gt1, %inv_t, %tan_half : f32
+    %u2 = scalar.mulf %u_at, %u_at : f32
+    %at_c4 = scalar.constant 0.0208351 : f32
+    %at_c3 = scalar.constant -0.0851330 : f32
+    %at_c2 = scalar.constant 0.1801410 : f32
+    %at_c1 = scalar.constant -0.3302995 : f32
+    %at_c0 = scalar.constant 0.9998660 : f32
+    %at_m3 = scalar.mulf %at_c4, %u2 : f32
+    %at_p3 = scalar.addf %at_m3, %at_c3 : f32
+    %at_m2 = scalar.mulf %at_p3, %u2 : f32
+    %at_p2 = scalar.addf %at_m2, %at_c2 : f32
+    %at_m1 = scalar.mulf %at_p2, %u2 : f32
+    %at_p1 = scalar.addf %at_m1, %at_c1 : f32
+    %at_m0 = scalar.mulf %at_p1, %u2 : f32
+    %at_p0 = scalar.addf %at_m0, %at_c0 : f32
+    %at_u = scalar.mulf %u_at, %at_p0 : f32
+    %half_pi = scalar.constant 1.5707963267948966 : f32
+    %at_hi = scalar.subf %half_pi, %at_u : f32
+    %atan_t = scf.select %gt1, %at_hi, %at_u : f32
+    %rad2deg2 = scalar.constant 114.59155902616465 : f32
+    %fov_deg = scalar.mulf %atan_t, %rad2deg2 : f32
+    // f_px_512 = (16 / tan_half) * 512 / 32 = 256 / tan_half; f_px_1024 = 512 / tan_half
+    // distance = f_px_512 * (-0.5) / (-256.0) = f_px_512 / 512.0 = 0.5 / tan_half!
+    %_f280 = scalar.constant 256.0 : f32
+    %f512 = scalar.divf %_f280, %tan_half : f32
+    %_f281 = scalar.constant 512.0 : f32
+    %f1024 = scalar.divf %_f281, %tan_half : f32
+    %dist = scalar.divf %half, %tan_half : f32
+    view.store %tan_half, %cv[0] : f32, view<8xf32>
+    view.store %f512, %cv[1] : f32, view<8xf32>
+    view.store %f1024, %cv[2] : f32, view<8xf32>
+    view.store %dist, %cv[3] : f32, view<8xf32>
+    view.store %fov_deg, %cv[4] : f32, view<8xf32>
+  }
+  kernel.return
+}
+
+// ============================================================================
+// 2. NAF (Apache-2.0): Concat [S,S,128]+[S,S,128] -> AdaptiveAvgPool + 4-head 2D RoPE + Fused 9x9 Cross-Attn
+// ============================================================================
+kernel.def target(@t3d_wave32) @naf_concat_pool_rope(%grid_p: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%grid_p, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%s_in: index, %s_out: index, %grid_p: index, %a128: buffer, %b128: buffer, %periods: buffer, %q_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %si = index.assume %s_in [ge(%s_in, 1), le(%s_in, 1024)] : index
+  %so = index.assume %s_out [ge(%s_out, 1), le(%s_out, 1024)] : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %npix = index.mul %so, %so : index
+  %wg = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 128)] : index
+
+  %av = buffer.view %a128[%origin] : buffer -> view<[%si]x[%si]x128xf32>
+  %bv = buffer.view %b128[%origin] : buffer -> view<[%si]x[%si]x128xf32>
+  %pv = buffer.view %periods[%origin] : buffer -> view<16xf32>
+  %qv = buffer.view %q_out[%origin] : buffer -> view<[%so]x[%so]x256xf32>
+
+  // 128 threads -> each thread handles 1 pair (d, d+32) inside head h = tid/32, d = tid%32!
+  %head = index.div %tid, %c32 : index
+  %d = index.rem %tid, %c32 : index
+  %h_base = index.mul %head, %c64 : index
+  %c0_idx = index.add %h_base, %d : index
+  %c1_idx = index.add %c0_idx, %c32 : index
+  %is_x_ax = index.cmp uge, %d, %c16 : index
+  %p_idx = index.rem %d, %c16 : index
+  %per = view.load %pv[%p_idx] : view<16xf32> -> f32
+  %twopi = scalar.constant 6.283185307179586 : f32
+  %inv_per = scalar.divf %twopi, %per : f32
+  %_f282 = index.cast %so : index to i32
+  %sof = scalar.uitofp %_f282 : i32 to f32
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  %z0 = scalar.constant 0.0 : f32
+  %ratio = index.div %si, %so : index
+  %rat_a = index.assume %ratio [ge(%ratio, 1), le(%ratio, 4)] : index
+  %_f283 = index.mul %rat_a, %rat_a : index
+  %_f284 = index.cast %_f283 : index to i32
+  %_f285 = scalar.uitofp %_f284 : i32 to f32
+  %inv_r2 = scalar.divf %one, %_f285 : f32
+
+  scf.for %pix = [%wg to %npix step %gp] {
+    %_f286 = index.div %pix, %so : index
+    %oy = index.assume %_f286 [ge(%_f286, 0), lt(%_f286, %so)] : index
+    %_f287 = index.rem %pix, %so : index
+    %ox = index.assume %_f287 [ge(%_f287, 0), lt(%_f287, %so)] : index
+    %y0 = index.mul %oy, %rat_a : index
+    %x0 = index.mul %ox, %rat_a : index
+    %is_b = index.cmp uge, %c0_idx, %c128 : index
+    %_f288 = index.sub %c0_idx, %c128 : index
+    %_f289 = scf.select %is_b, %_f288, %c0_idx : index
+    %ch0_s = index.assume %_f289 [ge(%_f289, 0), lt(%_f289, 128)] : index
+    %_f290 = index.sub %c1_idx, %c128 : index
+    %_f291 = scf.select %is_b, %_f290, %c1_idx : index
+    %ch1_s = index.assume %_f291 [ge(%_f291, 0), lt(%_f291, 128)] : index
+
+    %s0, %s1 = scf.for %ry = [%c0 to %rat_a step %c1](%u0 = %z0 : f32, %u1 = %z0 : f32) -> (f32, f32) {
+      %_f292 = index.add %y0, %ry : index
+      %iy = index.assume %_f292 [ge(%_f292, 0), lt(%_f292, %si)] : index
+      %v0, %v1 = scf.for %rx = [%c0 to %rat_a step %c1](%w0 = %u0 : f32, %w1 = %u1 : f32) -> (f32, f32) {
+        %_f293 = index.add %x0, %rx : index
+        %ix = index.assume %_f293 [ge(%_f293, 0), lt(%_f293, %si)] : index
+        %e0, %e1 = scf.if %is_b -> (f32, f32) {
+          %_f294 = view.load %bv[%iy, %ix, %ch0_s] : view<[%si]x[%si]x128xf32> -> f32
+          %_f295 = view.load %bv[%iy, %ix, %ch1_s] : view<[%si]x[%si]x128xf32> -> f32
+          scf.yield %_f294, %_f295 : f32, f32
+        } else {
+          %_f296 = view.load %av[%iy, %ix, %ch0_s] : view<[%si]x[%si]x128xf32> -> f32
+          %_f297 = view.load %av[%iy, %ix, %ch1_s] : view<[%si]x[%si]x128xf32> -> f32
+          scf.yield %_f296, %_f297 : f32, f32
+        }
+        %_f298 = scalar.addf %w0, %e0 : f32
+        %_f299 = scalar.addf %w1, %e1 : f32
+        scf.yield %_f298, %_f299 : f32, f32
+      }
+      scf.yield %v0, %v1 : f32, f32
+    }
+    %x0v = scalar.mulf %s0, %inv_r2 : f32
+    %x1v = scalar.mulf %s1, %inv_r2 : f32
+    %_f300 = index.cast %oy : index to i32
+    %_f301 = scalar.uitofp %_f300 : i32 to f32
+    %_f302 = scalar.addf %_f301, %half : f32
+    %_f303 = scalar.divf %_f302, %sof : f32
+    %_f304 = scalar.mulf %_f303, %two : f32
+    %cy = scalar.subf %_f304, %one : f32
+    %_f305 = index.cast %ox : index to i32
+    %_f306 = scalar.uitofp %_f305 : i32 to f32
+    %_f307 = scalar.addf %_f306, %half : f32
+    %_f308 = scalar.divf %_f307, %sof : f32
+    %_f309 = scalar.mulf %_f308, %two : f32
+    %cx = scalar.subf %_f309, %one : f32
+    %coord = scf.select %is_x_ax, %cx, %cy : f32
+    %ang = scalar.mulf %coord, %inv_per : f32
+    %cs = scalar.cosf<afn> %ang : f32
+    %sn = scalar.sinf<afn> %ang : f32
+    %_f310 = scalar.mulf %x0v, %cs : f32
+    %_f311 = scalar.mulf %x1v, %sn : f32
+    %r0 = scalar.subf %_f310, %_f311 : f32
+    %_f312 = scalar.mulf %x0v, %sn : f32
+    %_f313 = scalar.mulf %x1v, %cs : f32
+    %r1 = scalar.addf %_f312, %_f313 : f32
+    view.store %r0, %qv[%oy, %ox, %c0_idx] : f32, view<[%so]x[%so]x256xf32>
+    view.store %r1, %qv[%oy, %ox, %c1_idx] : f32, view<[%so]x[%so]x256xf32>
+  }
+  kernel.return
+}
+
+// Downsample q_map [Hq, Hq, 256] -> k_map [Hk, Hk, 256] via exact box avg pool (Hq / Hk in {8, 16})
+kernel.def target(@t3d_wave32) @naf_avg_pool_k(%grid_p: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_p, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%hq: index, %hk: index, %grid_p: index, %q_map: buffer, %k_map: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %hqa = index.assume %hq [ge(%hq, 32), le(%hq, 1024)] : index
+  %hka = index.assume %hk [ge(%hk, 16), le(%hk, 64)] : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %_f314 = index.div %hqa, %hka : index
+  %rat = index.assume %_f314 [ge(%_f314, 1), le(%_f314, 32)] : index
+  %npix = index.mul %hka, %hka : index
+  %wg = kernel.workgroup.id<x> : index
+  %c_r = kernel.workitem.id<x> : index
+  %c = index.assume %c_r [ge(%c_r, 0), lt(%c_r, 256)] : index
+  %qv = buffer.view %q_map[%origin] : buffer -> view<[%hqa]x[%hqa]x256xf32>
+  %kv = buffer.view %k_map[%origin] : buffer -> view<[%hka]x[%hka]x256xf32>
+  %z0 = scalar.constant 0.0 : f32
+  %_f315 = scalar.constant 1.0 : f32
+  %_f316 = index.mul %rat, %rat : index
+  %_f317 = index.cast %_f316 : index to i32
+  %_f318 = scalar.uitofp %_f317 : i32 to f32
+  %inv = scalar.divf %_f315, %_f318 : f32
+  scf.for %pix = [%wg to %npix step %gp] {
+    %_f319 = index.div %pix, %hka : index
+    %ky = index.assume %_f319 [ge(%_f319, 0), lt(%_f319, %hka)] : index
+    %_f320 = index.rem %pix, %hka : index
+    %kx = index.assume %_f320 [ge(%_f320, 0), lt(%_f320, %hka)] : index
+    %y0 = index.mul %ky, %rat : index
+    %x0 = index.mul %kx, %rat : index
+    %sm = scf.for %ry = [%c0 to %rat step %c1](%s0 = %z0 : f32) -> (f32) {
+      %_f321 = index.add %y0, %ry : index
+      %iy = index.assume %_f321 [ge(%_f321, 0), lt(%_f321, %hqa)] : index
+      %s1 = scf.for %rx = [%c0 to %rat step %c1](%s2 = %s0 : f32) -> (f32) {
+        %_f322 = index.add %x0, %rx : index
+        %ix = index.assume %_f322 [ge(%_f322, 0), lt(%_f322, %hqa)] : index
+        %_f323 = view.load %qv[%iy, %ix, %c] : view<[%hqa]x[%hqa]x256xf32> -> f32
+        %_f324 = scalar.addf %s2, %_f323 : f32
+        scf.yield %_f324 : f32
+      }
+      scf.yield %s1 : f32
+    }
+    %_f325 = scalar.mulf %sm, %inv : f32
+    view.store %_f325, %kv[%ky, %kx, %c] : f32, view<[%hka]x[%hka]x256xf32>
+  }
+  kernel.return
+}
+
+// Fused NAF 9x9 Neighborhood Cross-Attention:
+// q_map [Hq, Hq, 256] (4x64), k_map [Hk, Hk, 256] (4x64), lr_v [Hk*Hk+5, 1024] (skip 5 prefix tokens! 4x256)
+// -> hr_out [Hq, Hq, 1024] F32!
+// 1 WG (256 threads = 4 heads x 64 threads/head? No: 1 WG per (pixel, head) with 256 threads = 1 thread per output channel vd=256!)
+kernel.def target(@t3d_wave32) @naf_cross_attn_9x9(%grid_p: index) {
+  %c4 = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_p, %c4, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%hq: index, %hk: index, %grid_p: index, %q_map: buffer, %k_map: buffer, %dinov3_f32: buffer, %hr_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c9 = index.constant 9 : index
+  %c64 = index.constant 64 : index
+  %c81 = index.constant 81 : index
+  %c256 = index.constant 256 : index
+  %hqa = index.assume %hq [ge(%hq, 32), le(%hq, 1024)] : index
+  %hka = index.assume %hk [ge(%hk, 16), le(%hk, 64)] : index
+  %gp = index.assume %grid_p [ge(%grid_p, 1)] : index
+  %npix = index.mul %hqa, %hqa : index
+  %_f326 = index.mul %hka, %hka : index
+  %ntok_v = index.add %_f326, %c5 : index
+  %hk_m9 = index.sub %hka, %c9 : index
+
+  %wg = kernel.workgroup.id<x> : index
+  %head_r = kernel.workgroup.id<y> : index
+  %head = index.assume %head_r [ge(%head_r, 0), lt(%head_r, 4)] : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+
+  %qv = buffer.view %q_map[%origin] : buffer -> view<[%hqa]x[%hqa]x256xf32>
+  %kv = buffer.view %k_map[%origin] : buffer -> view<[%hka]x[%hka]x256xf32>
+  %vv = buffer.view %dinov3_f32[%origin] : buffer -> view<[%ntok_v]x1024xf32>
+  %ov = buffer.view %hr_out[%origin] : buffer -> view<[%hqa]x[%hqa]x1024xf32>
+
+  // LDS: q_vec[64] (256B) + weights[81] (324B) = 580B!
+  %q_b = index.constant 256 : offset
+  %w_b = index.constant 324 : offset
+  %qs_buf = buffer.alloca<workgroup> align(16) %q_b : buffer
+  %ws_buf = buffer.alloca<workgroup> align(16) %w_b : buffer
+  %qs = buffer.view %qs_buf[%origin] : buffer -> view<64xf32>
+  %ws = buffer.view %ws_buf[%origin] : buffer -> view<81xf32>
+
+  %qh_base = index.mul %head, %c64 : index
+  %vh_base = index.mul %head, %c256 : index
+  %_f327 = index.add %vh_base, %tid : index
+  %v_col = index.assume %_f327 [ge(%_f327, 0), lt(%_f327, 1024)] : index
+  %scale = scalar.constant 0.125 : f32
+  %z0 = scalar.constant 0.0 : f32
+  %ninf = scalar.constant -1.0e+30 : f32
+
+  scf.for %pix = [%wg to %npix step %gp] {
+    %_f328 = index.div %pix, %hqa : index
+    %oy = index.assume %_f328 [ge(%_f328, 0), lt(%_f328, %hqa)] : index
+    %_f329 = index.rem %pix, %hqa : index
+    %ox = index.assume %_f329 [ge(%_f329, 0), lt(%_f329, %hqa)] : index
+
+    // Load 64-dim Q vector into LDS
+    %lt64 = index.cmp ult, %tid, %c64 : index
+    scf.if %lt64 {
+      %d = index.assume %tid [ge(%tid, 0), lt(%tid, 64)] : index
+      %_f330 = index.add %qh_base, %d : index
+      %qc = index.assume %_f330 [ge(%_f330, 0), lt(%_f330, 256)] : index
+      %_f331 = view.load %qv[%oy, %ox, %qc] : view<[%hqa]x[%hqa]x256xf32> -> f32
+      view.store %_f331, %qs[%d] : f32, view<64xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Window origin: clamp((oy * Hk) // Hq - 4, 0, Hk - 9)
+    %_f332 = index.mul %oy, %hka : index
+    %cy = index.div %_f332, %hqa : index
+    %_f333 = index.mul %ox, %hka : index
+    %cx = index.div %_f333, %hqa : index
+    %_f334 = index.cmp uge, %cy, %c4 : index
+    %_f335 = index.sub %cy, %c4 : index
+    %ys_p = scf.select %_f334, %_f335, %c0 : index
+    %_f336 = index.cmp uge, %cx, %c4 : index
+    %_f337 = index.sub %cx, %c4 : index
+    %xs_p = scf.select %_f336, %_f337, %c0 : index
+    %_f338 = index.cmp ule, %ys_p, %hk_m9 : index
+    %ys0 = scf.select %_f338, %ys_p, %hk_m9 : index
+    %_f339 = index.cmp ule, %xs_p, %hk_m9 : index
+    %xs0 = scf.select %_f339, %xs_p, %hk_m9 : index
+
+    // Threads 0..80 compute all 81 dot products in parallel!
+    %lt81 = index.cmp ult, %tid, %c81 : index
+    %my_sc = scf.if %lt81 -> (f32) {
+      %wy = index.div %tid, %c9 : index
+      %wx = index.rem %tid, %c9 : index
+      %_f340 = index.add %ys0, %wy : index
+      %ky = index.assume %_f340 [ge(%_f340, 0), lt(%_f340, %hka)] : index
+      %_f341 = index.add %xs0, %wx : index
+      %kx = index.assume %_f341 [ge(%_f341, 0), lt(%_f341, %hka)] : index
+      %dot = scf.for %d = [%c0 to %c64 step %c1](%s = %z0 : f32) -> (f32) {
+        %_f342 = index.add %qh_base, %d : index
+        %qc = index.assume %_f342 [ge(%_f342, 0), lt(%_f342, 256)] : index
+        %qval = view.load %qs[%d] : view<64xf32> -> f32
+        %kval = view.load %kv[%ky, %kx, %qc] : view<[%hka]x[%hka]x256xf32> -> f32
+        %_f343 = scalar.mulf %qval, %kval : f32
+        %_f344 = scalar.addf %s, %_f343 : f32
+        scf.yield %_f344 : f32
+      }
+      %_f345 = scalar.mulf %dot, %scale : f32
+      scf.yield %_f345 : f32
+    } else {
+      scf.yield %ninf : f32
+    }
+    %rmax = kernel.workgroup.reduce<maxnumf> %my_sc : f32
+    %_f346 = scalar.subf %my_sc, %rmax : f32
+    %_f347 = scalar.expf<afn> %_f346 : f32
+    %my_ex = scf.select %lt81, %_f347, %z0 : f32
+    %rsum = kernel.workgroup.reduce<addf> %my_ex : f32
+    scf.if %lt81 {
+      %n_i = index.assume %tid [ge(%tid, 0), lt(%tid, 81)] : index
+      %_f348 = scalar.divf %my_ex, %rsum : f32
+      view.store %_f348, %ws[%n_i] : f32, view<81xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // All 256 threads accumulate their output channel v_col across the 81 neighbors!
+    %out_v = scf.for %ni = [%c0 to %c81 step %c1](%acc = %z0 : f32) -> (f32) {
+      %wt = view.load %ws[%ni] : view<81xf32> -> f32
+      %wy = index.div %ni, %c9 : index
+      %wx = index.rem %ni, %c9 : index
+      %ky = index.add %ys0, %wy : index
+      %kx = index.add %xs0, %wx : index
+      %_f349 = index.madd %ky, %hka, %kx : index
+      %_f350 = index.add %c5, %_f349 : index
+      %vtok = index.assume %_f350 [ge(%_f350, 0), lt(%_f350, %ntok_v)] : index
+      %vv_e = view.load %vv[%vtok, %v_col] : view<[%ntok_v]x1024xf32> -> f32
+      %_f351 = scalar.mulf %wt, %vv_e : f32
+      %_f352 = scalar.addf %acc, %_f351 : f32
+      scf.yield %_f352 : f32
+    }
+    view.store %out_v, %ov[%oy, %ox, %v_col] : f32, view<[%hqa]x[%hqa]x1024xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}
+
+// ============================================================================
+// 3. Pixal3D 2D->3D Perspective Projection & Bilinear Grid Sample (align_corners=False, border clamp)
+//    - is_dense16=true: projects dense 16^3 -> [4096, 1024] BF16 from dinov3_512 (skip 5 prefix tokens)
+//    - is_dense16=false: projects sparse coords[N_valid, 3] -> [N_cap, 2048] BF16 = concat(LR_1024, HR_1024)
+// ============================================================================
+kernel.def target(@t3d_wave32) @p3d_proj_grid_sample(%grid_m: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_m, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%rows_cap: index, %grid_res: index, %img_res: index, %lr_s: index, %hr_s: index, %grid_m: index, %is_dense16: i1, %use_meta: i1, %meta_slot: index, %use_f1024: i1, %meta_buf: buffer, %cam_buf: buffer, %coords_i32: buffer, %dinov3_f32: buffer, %hr_f32: buffer, %proj_bf16: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+
+  %rcap = index.assume %rows_cap [ge(%rows_cap, 1), le(%rows_cap, 65536)] : index
+  %gr = index.assume %grid_res [ge(%grid_res, 2), le(%grid_res, 64)] : index
+  %lrs = index.assume %lr_s [ge(%lr_s, 16), le(%lr_s, 64)] : index
+  %hrs = index.assume %hr_s [ge(%hr_s, 16), le(%hr_s, 1024)] : index
+  %gm = index.assume %grid_m [ge(%grid_m, 1)] : index
+  %ms = index.assume %meta_slot [ge(%meta_slot, 0), lt(%meta_slot, 32)] : index
+  %mv = buffer.view %meta_buf[%origin] : buffer -> view<32xi32>
+  %n_valid = scf.if %use_meta -> (index) {
+    %_f353 = view.load %mv[%ms] : view<32xi32> -> i32
+    %nx = index.cast %_f353 : i32 to index
+    %_f354 = index.cmp ule, %nx, %rcap : index
+    %_f355 = scf.select %_f354, %nx, %rcap : index
+    scf.yield %_f355 : index
+  } else {
+    scf.yield %rcap : index
+  }
+
+  %cv = buffer.view %cam_buf[%origin] : buffer -> view<8xf32>
+  %_f356 = view.load %cv[2] : view<8xf32> -> f32
+  %_f357 = view.load %cv[1] : view<8xf32> -> f32
+  %f_px = scf.select %use_f1024, %_f356, %_f357 : f32
+  %dist = view.load %cv[3] : view<8xf32> -> f32
+
+  %coordv = buffer.view %coords_i32[%origin] : buffer -> view<[%rcap]x3xi32>
+  %_f358 = index.mul %lrs, %lrs : index
+  %ntok_lr = index.add %_f358, %c5 : index
+  %lrv = buffer.view %dinov3_f32[%origin] : buffer -> view<[%ntok_lr]x1024xf32>
+  %hrv = buffer.view %hr_f32[%origin] : buffer -> view<[%hrs]x[%hrs]x1024xf32>
+  %_f359 = index.constant 2048 : index
+  %out_dim = scf.select %is_dense16, %c1024, %_f359 : index
+  %ov = buffer.view %proj_bf16[%origin] : buffer -> view<[%rcap]x[%out_dim]xbf16>
+
+  %wg = kernel.workgroup.id<x> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [ge(%tid_r, 0), lt(%tid_r, 256)] : index
+
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  %z0 = scalar.constant 0.0 : f32
+  %eps = scalar.constant 1.0e-08 : f32
+  %_f360 = index.sub %gr, %c1 : index
+  %_f361 = index.cast %_f360 : index to i32
+  %grm1f = scalar.uitofp %_f361 : i32 to f32
+  %_f362 = index.cast %img_res : index to i32
+  %imf = scalar.uitofp %_f362 : i32 to f32
+  %im_half = scalar.mulf %imf, %half : f32
+  %_f363 = index.cast %lrs : index to i32
+  %lrsf = scalar.uitofp %_f363 : i32 to f32
+  %_f364 = index.cast %hrs : index to i32
+  %hrsf = scalar.uitofp %_f364 : i32 to f32
+  %lrm1f = scalar.subf %lrsf, %one : f32
+  %hrm1f = scalar.subf %hrsf, %one : f32
+  %lrm1 = index.sub %lrs, %c1 : index
+  %hrm1 = index.sub %hrs, %c1 : index
+
+  scf.for %row = [%wg to %n_valid step %gm] {
+    %row_a = index.assume %row [ge(%row, 0), lt(%row, %rcap)] : index
+    %px, %py, %pz = scf.if %is_dense16 -> (f32, f32, f32) {
+      %ix = index.div %row_a, %c256 : index
+      %rem = index.rem %row_a, %c256 : index
+      %iy = index.div %rem, %c16 : index
+      %iz = index.rem %rem, %c16 : index
+      %_f365 = index.cast %ix : index to i32
+      %_f366 = scalar.uitofp %_f365 : i32 to f32
+      %_f367 = scalar.divf %_f366, %grm1f : f32
+      %_f368 = scalar.mulf %_f367, %two : f32
+      %fx = scalar.subf %_f368, %one : f32
+      %_f369 = index.cast %iy : index to i32
+      %_f370 = scalar.uitofp %_f369 : i32 to f32
+      %_f371 = scalar.divf %_f370, %grm1f : f32
+      %_f372 = scalar.mulf %_f371, %two : f32
+      %fy = scalar.subf %_f372, %one : f32
+      %_f373 = index.cast %iz : index to i32
+      %_f374 = scalar.uitofp %_f373 : i32 to f32
+      %_f375 = scalar.divf %_f374, %grm1f : f32
+      %_f376 = scalar.mulf %_f375, %two : f32
+      %fz = scalar.subf %_f376, %one : f32
+      scf.yield %fx, %fy, %fz : f32, f32, f32
+    } else {
+      %_f377 = view.load %coordv[%row_a, 0] : view<[%rcap]x3xi32> -> i32
+      %_f378 = scalar.sitofp %_f377 : i32 to f32
+      %_f379 = scalar.divf %_f378, %grm1f : f32
+      %_f380 = scalar.mulf %_f379, %two : f32
+      %fx = scalar.subf %_f380, %one : f32
+      %_f381 = view.load %coordv[%row_a, 1] : view<[%rcap]x3xi32> -> i32
+      %_f382 = scalar.sitofp %_f381 : i32 to f32
+      %_f383 = scalar.divf %_f382, %grm1f : f32
+      %_f384 = scalar.mulf %_f383, %two : f32
+      %fy = scalar.subf %_f384, %one : f32
+      %_f385 = view.load %coordv[%row_a, 2] : view<[%rcap]x3xi32> -> i32
+      %_f386 = scalar.sitofp %_f385 : i32 to f32
+      %_f387 = scalar.divf %_f386, %grm1f : f32
+      %_f388 = scalar.mulf %_f387, %two : f32
+      %fz = scalar.subf %_f388, %one : f32
+      scf.yield %fx, %fy, %fz : f32, f32, f32
+    }
+    // World -> camera (s = 0.5): x_cam = px*0.5, y_cam = py*0.5, z_cam = -(-pz*0.5 + dist) = pz*0.5 - dist
+    %xc = scalar.mulf %px, %half : f32
+    %yc = scalar.mulf %py, %half : f32
+    %_f389 = scalar.mulf %pz, %half : f32
+    %_f390 = scalar.subf %dist, %_f389 : f32
+    %neg_zc = scalar.addf %_f390, %eps : f32
+    %_f391 = scalar.mulf %f_px, %xc : f32
+    %_f392 = scalar.divf %_f391, %neg_zc : f32
+    %x_px = scalar.addf %_f392, %im_half : f32
+    %_f393 = scalar.negf %f_px : f32
+    %_f394 = scalar.mulf %_f393, %yc : f32
+    %_f395 = scalar.divf %_f394, %neg_zc : f32
+    %y_px = scalar.addf %_f395, %im_half : f32
+    // u_norm = (x_px + 0.5) / img_res in [0, 1] -> grid_sample(align_corners=False): idx = u_norm * S - 0.5!
+    %_f396 = scalar.addf %x_px, %half : f32
+    %un = scalar.divf %_f396, %imf : f32
+    %_f397 = scalar.addf %y_px, %half : f32
+    %vn = scalar.divf %_f397, %imf : f32
+
+    // Sample LR [lrs, lrs, 1024] (border clamped)
+    %_f398 = scalar.mulf %un, %lrsf : f32
+    %_f399 = scalar.subf %_f398, %half : f32
+    %_f400 = scalar.maxnumf %_f399, %z0 : f32
+    %lfx = scalar.minnumf %_f400, %lrm1f : f32
+    %_f401 = scalar.mulf %vn, %lrsf : f32
+    %_f402 = scalar.subf %_f401, %half : f32
+    %_f403 = scalar.maxnumf %_f402, %z0 : f32
+    %lfy = scalar.minnumf %_f403, %lrm1f : f32
+    %lx0f = scalar.floorf %lfx : f32
+    %ly0f = scalar.floorf %lfy : f32
+    %llx = scalar.subf %lfx, %lx0f : f32
+    %lly = scalar.subf %lfy, %ly0f : f32
+    %_f404 = scalar.fptosi %lx0f : f32 to i32
+    %_f405 = index.cast %_f404 : i32 to index
+    %lx0 = index.assume %_f405 [ge(%_f405, 0), lt(%_f405, %lrs)] : index
+    %_f406 = scalar.fptosi %ly0f : f32 to i32
+    %_f407 = index.cast %_f406 : i32 to index
+    %ly0 = index.assume %_f407 [ge(%_f407, 0), lt(%_f407, %lrs)] : index
+    %lx1p = index.add %lx0, %c1 : index
+    %ly1p = index.add %ly0, %c1 : index
+    %_f408 = index.cmp ult, %lx1p, %lrs : index
+    %_f409 = scf.select %_f408, %lx1p, %lrm1 : index
+    %lx1 = index.assume %_f409 [ge(%_f409, 0), lt(%_f409, %lrs)] : index
+    %_f410 = index.cmp ult, %ly1p, %lrs : index
+    %_f411 = scf.select %_f410, %ly1p, %lrm1 : index
+    %ly1 = index.assume %_f411 [ge(%_f411, 0), lt(%_f411, %lrs)] : index
+    %_f412 = index.madd %ly0, %lrs, %lx0 : index
+    %_f413 = index.add %c5, %_f412 : index
+    %lt00 = index.assume %_f413 [ge(%_f413, 0), lt(%_f413, %ntok_lr)] : index
+    %_f414 = index.madd %ly0, %lrs, %lx1 : index
+    %_f415 = index.add %c5, %_f414 : index
+    %lt01 = index.assume %_f415 [ge(%_f415, 0), lt(%_f415, %ntok_lr)] : index
+    %_f416 = index.madd %ly1, %lrs, %lx0 : index
+    %_f417 = index.add %c5, %_f416 : index
+    %lt10 = index.assume %_f417 [ge(%_f417, 0), lt(%_f417, %ntok_lr)] : index
+    %_f418 = index.madd %ly1, %lrs, %lx1 : index
+    %_f419 = index.add %c5, %_f418 : index
+    %lt11 = index.assume %_f419 [ge(%_f419, 0), lt(%_f419, %ntok_lr)] : index
+    %_f420 = scalar.subf %one, %lly : f32
+    %_f421 = scalar.subf %one, %llx : f32
+    %lw00 = scalar.mulf %_f420, %_f421 : f32
+    %_f422 = scalar.subf %one, %lly : f32
+    %lw01 = scalar.mulf %_f422, %llx : f32
+    %_f423 = scalar.subf %one, %llx : f32
+    %lw10 = scalar.mulf %lly, %_f423 : f32
+    %lw11 = scalar.mulf %lly, %llx : f32
+
+    scf.for %rep = [%c0 to %c4 step %c1] unroll {
+      %_f424 = index.madd %rep, %c256, %tid : index
+      %c = index.assume %_f424 [ge(%_f424, 0), lt(%_f424, 1024), lt(%_f424, %out_dim)] : index
+      %_f425 = view.load %lrv[%lt00, %c] : view<[%ntok_lr]x1024xf32> -> f32
+      %_f426 = scalar.mulf %_f425, %lw00 : f32
+      %_f427 = view.load %lrv[%lt01, %c] : view<[%ntok_lr]x1024xf32> -> f32
+      %_f428 = scalar.mulf %_f427, %lw01 : f32
+      %_f429 = scalar.addf %_f426, %_f428 : f32
+      %_f430 = view.load %lrv[%lt10, %c] : view<[%ntok_lr]x1024xf32> -> f32
+      %_f431 = scalar.mulf %_f430, %lw10 : f32
+      %_f432 = view.load %lrv[%lt11, %c] : view<[%ntok_lr]x1024xf32> -> f32
+      %_f433 = scalar.mulf %_f432, %lw11 : f32
+      %_f434 = scalar.addf %_f431, %_f433 : f32
+      %val = scalar.addf %_f429, %_f434 : f32
+      %_f435 = scalar.fptrunc %val : f32 to bf16
+      view.store %_f435, %ov[%row_a, %c] : bf16, view<[%rcap]x[%out_dim]xbf16>
+    }
+
+    %_f436 = scalar.constant true : i1
+    %do_hr = scalar.xori %is_dense16, %_f436 : i1
+    scf.if %do_hr {
+      %_f437 = scalar.mulf %un, %hrsf : f32
+      %_f438 = scalar.subf %_f437, %half : f32
+      %_f439 = scalar.maxnumf %_f438, %z0 : f32
+      %hfx = scalar.minnumf %_f439, %hrm1f : f32
+      %_f440 = scalar.mulf %vn, %hrsf : f32
+      %_f441 = scalar.subf %_f440, %half : f32
+      %_f442 = scalar.maxnumf %_f441, %z0 : f32
+      %hfy = scalar.minnumf %_f442, %hrm1f : f32
+      %hx0f = scalar.floorf %hfx : f32
+      %hy0f = scalar.floorf %hfy : f32
+      %hlx = scalar.subf %hfx, %hx0f : f32
+      %hly = scalar.subf %hfy, %hy0f : f32
+      %_f443 = scalar.fptosi %hx0f : f32 to i32
+      %_f444 = index.cast %_f443 : i32 to index
+      %hx0 = index.assume %_f444 [ge(%_f444, 0), lt(%_f444, %hrs)] : index
+      %_f445 = scalar.fptosi %hy0f : f32 to i32
+      %_f446 = index.cast %_f445 : i32 to index
+      %hy0 = index.assume %_f446 [ge(%_f446, 0), lt(%_f446, %hrs)] : index
+      %hx1p = index.add %hx0, %c1 : index
+      %hy1p = index.add %hy0, %c1 : index
+      %_f447 = index.cmp ult, %hx1p, %hrs : index
+      %_f448 = scf.select %_f447, %hx1p, %hrm1 : index
+      %hx1 = index.assume %_f448 [ge(%_f448, 0), lt(%_f448, %hrs)] : index
+      %_f449 = index.cmp ult, %hy1p, %hrs : index
+      %_f450 = scf.select %_f449, %hy1p, %hrm1 : index
+      %hy1 = index.assume %_f450 [ge(%_f450, 0), lt(%_f450, %hrs)] : index
+      %_f451 = scalar.subf %one, %hly : f32
+      %_f452 = scalar.subf %one, %hlx : f32
+      %hw00 = scalar.mulf %_f451, %_f452 : f32
+      %_f453 = scalar.subf %one, %hly : f32
+      %hw01 = scalar.mulf %_f453, %hlx : f32
+      %_f454 = scalar.subf %one, %hlx : f32
+      %hw10 = scalar.mulf %hly, %_f454 : f32
+      %hw11 = scalar.mulf %hly, %hlx : f32
+      scf.for %rep = [%c0 to %c4 step %c1] unroll {
+        %_f455 = index.madd %rep, %c256, %tid : index
+        %c = index.assume %_f455 [ge(%_f455, 0), lt(%_f455, 1024)] : index
+        %_f456 = index.add %c, %c1024 : index
+        %co = index.assume %_f456 [ge(%_f456, 0), lt(%_f456, %out_dim)] : index
+        %_f457 = view.load %hrv[%hy0, %hx0, %c] : view<[%hrs]x[%hrs]x1024xf32> -> f32
+        %_f458 = scalar.mulf %_f457, %hw00 : f32
+        %_f459 = view.load %hrv[%hy0, %hx1, %c] : view<[%hrs]x[%hrs]x1024xf32> -> f32
+        %_f460 = scalar.mulf %_f459, %hw01 : f32
+        %_f461 = scalar.addf %_f458, %_f460 : f32
+        %_f462 = view.load %hrv[%hy1, %hx0, %c] : view<[%hrs]x[%hrs]x1024xf32> -> f32
+        %_f463 = scalar.mulf %_f462, %hw10 : f32
+        %_f464 = view.load %hrv[%hy1, %hx1, %c] : view<[%hrs]x[%hrs]x1024xf32> -> f32
+        %_f465 = scalar.mulf %_f464, %hw11 : f32
+        %_f466 = scalar.addf %_f463, %_f465 : f32
+        %val = scalar.addf %_f461, %_f466 : f32
+        %_f467 = scalar.fptrunc %val : f32 to bf16
+        view.store %_f467, %ov[%row_a, %co] : bf16, view<[%rcap]x[%out_dim]xbf16>
+      }
+    }
+  }
+  kernel.return
+}
+
+// Full MoGe v1 (MIT) monocular geometry & camera FOV estimator
+command.def public @p3d_moge_estimate_camera(%use_override_fov: i1, %override_fov: f32) launch(%w: buffer, %img_512_norm: buffer, %cam_buf: buffer) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index
+  %c48 = index.constant 48 : index
+  %c50 = index.constant 50 : index
+  %c64 = index.constant 64 : index
+  %c66 = index.constant 66 : index
+  %c100 = index.constant 100 : index
+  %c128 = index.constant 128 : index
+  %c200 = index.constant 200 : index
+  %c256 = index.constant 256 : index
+  %c400 = index.constant 400 : index
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %c2500 = index.constant 2500 : index
+  %c2501 = index.constant 2501 : index
+  %c3072 = index.constant 3072 : index
+  %c4096 = index.constant 4096 : index
+  %c313 = index.constant 313 : index
+  %gp = index.constant 512 : index
+  %b_x = index.constant 10244096 : offset
+  %b_qkv = index.constant 30732288 : offset
+  %b_mlp = index.constant 40976384 : offset
+  %b_h = index.constant 41943040 : offset
+  %b_h2 = index.constant 83886080 : offset
+  %b_pts = index.constant 1920000 : offset
+  %b_msk = index.constant 640000 : offset
+  %x = buffer.alloca<global> align(256) %b_x : buffer
+  %xn = buffer.alloca<global> align(256) %b_x : buffer
+  %qkv = buffer.alloca<global> align(256) %b_qkv : buffer
+  %q = buffer.alloca<global> align(256) %b_x : buffer
+  %k = buffer.alloca<global> align(256) %b_x : buffer
+  %v = buffer.alloca<global> align(256) %b_x : buffer
+  %att = buffer.alloca<global> align(256) %b_x : buffer
+  %mlp = buffer.alloca<global> align(256) %b_mlp : buffer
+  %h_a = buffer.alloca<global> align(256) %b_h : buffer
+  %h_b = buffer.alloca<global> align(256) %b_h2 : buffer
+  %h_c = buffer.alloca<global> align(256) %b_h2 : buffer
+  %pts = buffer.alloca<global> align(256) %b_pts : buffer
+  %msk = buffer.alloca<global> align(256) %b_msk : buffer
+  %pe_w = command.parameter %w, "backbone.patch_embed.proj.weight" : view<196x1024x3xf32>
+  %pe_b = command.parameter %w, "backbone.patch_embed.proj.bias" : view<1024xf32>
+  %cls = command.parameter %w, "backbone.cls_token" : view<1x1x1024xf32>
+  %pos = command.parameter %w, "backbone.pos_embed" : view<1x1370x1024xf32>
+  %bn_w = command.parameter %w, "backbone.norm.weight" : view<1024xf32>
+  %bn_b = command.parameter %w, "backbone.norm.bias" : view<1024xf32>
+  kernel.launch @moge_patch_embed_50(%img_512_norm, %pe_w, %pe_b, %cls, %pos, %x) : (buffer, view<196x1024x3xf32>, view<1024xf32>, view<1x1x1024xf32>, view<1x1370x1024xf32>, buffer)
+  %n1w_0 = command.parameter %w, "backbone.blocks.0.norm1.weight" : view<1024xf32>
+  %n1b_0 = command.parameter %w, "backbone.blocks.0.norm1.bias" : view<1024xf32>
+  %qkvw_0 = command.parameter %w, "backbone.blocks.0.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_0 = command.parameter %w, "backbone.blocks.0.attn.qkv.bias" : view<3072xf32>
+  %pw_0 = command.parameter %w, "backbone.blocks.0.attn.proj.weight" : view<1024x1024xf32>
+  %pb_0 = command.parameter %w, "backbone.blocks.0.attn.proj.bias" : view<1024xf32>
+  %ls1_0 = command.parameter %w, "backbone.blocks.0.ls1.gamma" : view<1024xf32>
+  %n2w_0 = command.parameter %w, "backbone.blocks.0.norm2.weight" : view<1024xf32>
+  %n2b_0 = command.parameter %w, "backbone.blocks.0.norm2.bias" : view<1024xf32>
+  %f1w_0 = command.parameter %w, "backbone.blocks.0.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_0 = command.parameter %w, "backbone.blocks.0.mlp.fc1.bias" : view<4096xf32>
+  %f2w_0 = command.parameter %w, "backbone.blocks.0.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_0 = command.parameter %w, "backbone.blocks.0.mlp.fc2.bias" : view<1024xf32>
+  %ls2_0 = command.parameter %w, "backbone.blocks.0.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_0, %n1b_0, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_0, %qkvb_0, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_0, %pb_0, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_0) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_0, %n2b_0, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_0, %f1b_0, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_0, %f2b_0, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_0) : (buffer, buffer, view<1024xf32>)
+  %n1w_1 = command.parameter %w, "backbone.blocks.1.norm1.weight" : view<1024xf32>
+  %n1b_1 = command.parameter %w, "backbone.blocks.1.norm1.bias" : view<1024xf32>
+  %qkvw_1 = command.parameter %w, "backbone.blocks.1.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_1 = command.parameter %w, "backbone.blocks.1.attn.qkv.bias" : view<3072xf32>
+  %pw_1 = command.parameter %w, "backbone.blocks.1.attn.proj.weight" : view<1024x1024xf32>
+  %pb_1 = command.parameter %w, "backbone.blocks.1.attn.proj.bias" : view<1024xf32>
+  %ls1_1 = command.parameter %w, "backbone.blocks.1.ls1.gamma" : view<1024xf32>
+  %n2w_1 = command.parameter %w, "backbone.blocks.1.norm2.weight" : view<1024xf32>
+  %n2b_1 = command.parameter %w, "backbone.blocks.1.norm2.bias" : view<1024xf32>
+  %f1w_1 = command.parameter %w, "backbone.blocks.1.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_1 = command.parameter %w, "backbone.blocks.1.mlp.fc1.bias" : view<4096xf32>
+  %f2w_1 = command.parameter %w, "backbone.blocks.1.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_1 = command.parameter %w, "backbone.blocks.1.mlp.fc2.bias" : view<1024xf32>
+  %ls2_1 = command.parameter %w, "backbone.blocks.1.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_1, %n1b_1, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_1, %qkvb_1, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_1, %pb_1, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_1) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_1, %n2b_1, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_1, %f1b_1, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_1, %f2b_1, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_1) : (buffer, buffer, view<1024xf32>)
+  %n1w_2 = command.parameter %w, "backbone.blocks.2.norm1.weight" : view<1024xf32>
+  %n1b_2 = command.parameter %w, "backbone.blocks.2.norm1.bias" : view<1024xf32>
+  %qkvw_2 = command.parameter %w, "backbone.blocks.2.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_2 = command.parameter %w, "backbone.blocks.2.attn.qkv.bias" : view<3072xf32>
+  %pw_2 = command.parameter %w, "backbone.blocks.2.attn.proj.weight" : view<1024x1024xf32>
+  %pb_2 = command.parameter %w, "backbone.blocks.2.attn.proj.bias" : view<1024xf32>
+  %ls1_2 = command.parameter %w, "backbone.blocks.2.ls1.gamma" : view<1024xf32>
+  %n2w_2 = command.parameter %w, "backbone.blocks.2.norm2.weight" : view<1024xf32>
+  %n2b_2 = command.parameter %w, "backbone.blocks.2.norm2.bias" : view<1024xf32>
+  %f1w_2 = command.parameter %w, "backbone.blocks.2.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_2 = command.parameter %w, "backbone.blocks.2.mlp.fc1.bias" : view<4096xf32>
+  %f2w_2 = command.parameter %w, "backbone.blocks.2.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_2 = command.parameter %w, "backbone.blocks.2.mlp.fc2.bias" : view<1024xf32>
+  %ls2_2 = command.parameter %w, "backbone.blocks.2.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_2, %n1b_2, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_2, %qkvb_2, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_2, %pb_2, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_2) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_2, %n2b_2, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_2, %f1b_2, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_2, %f2b_2, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_2) : (buffer, buffer, view<1024xf32>)
+  %n1w_3 = command.parameter %w, "backbone.blocks.3.norm1.weight" : view<1024xf32>
+  %n1b_3 = command.parameter %w, "backbone.blocks.3.norm1.bias" : view<1024xf32>
+  %qkvw_3 = command.parameter %w, "backbone.blocks.3.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_3 = command.parameter %w, "backbone.blocks.3.attn.qkv.bias" : view<3072xf32>
+  %pw_3 = command.parameter %w, "backbone.blocks.3.attn.proj.weight" : view<1024x1024xf32>
+  %pb_3 = command.parameter %w, "backbone.blocks.3.attn.proj.bias" : view<1024xf32>
+  %ls1_3 = command.parameter %w, "backbone.blocks.3.ls1.gamma" : view<1024xf32>
+  %n2w_3 = command.parameter %w, "backbone.blocks.3.norm2.weight" : view<1024xf32>
+  %n2b_3 = command.parameter %w, "backbone.blocks.3.norm2.bias" : view<1024xf32>
+  %f1w_3 = command.parameter %w, "backbone.blocks.3.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_3 = command.parameter %w, "backbone.blocks.3.mlp.fc1.bias" : view<4096xf32>
+  %f2w_3 = command.parameter %w, "backbone.blocks.3.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_3 = command.parameter %w, "backbone.blocks.3.mlp.fc2.bias" : view<1024xf32>
+  %ls2_3 = command.parameter %w, "backbone.blocks.3.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_3, %n1b_3, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_3, %qkvb_3, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_3, %pb_3, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_3) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_3, %n2b_3, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_3, %f1b_3, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_3, %f2b_3, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_3) : (buffer, buffer, view<1024xf32>)
+  %n1w_4 = command.parameter %w, "backbone.blocks.4.norm1.weight" : view<1024xf32>
+  %n1b_4 = command.parameter %w, "backbone.blocks.4.norm1.bias" : view<1024xf32>
+  %qkvw_4 = command.parameter %w, "backbone.blocks.4.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_4 = command.parameter %w, "backbone.blocks.4.attn.qkv.bias" : view<3072xf32>
+  %pw_4 = command.parameter %w, "backbone.blocks.4.attn.proj.weight" : view<1024x1024xf32>
+  %pb_4 = command.parameter %w, "backbone.blocks.4.attn.proj.bias" : view<1024xf32>
+  %ls1_4 = command.parameter %w, "backbone.blocks.4.ls1.gamma" : view<1024xf32>
+  %n2w_4 = command.parameter %w, "backbone.blocks.4.norm2.weight" : view<1024xf32>
+  %n2b_4 = command.parameter %w, "backbone.blocks.4.norm2.bias" : view<1024xf32>
+  %f1w_4 = command.parameter %w, "backbone.blocks.4.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_4 = command.parameter %w, "backbone.blocks.4.mlp.fc1.bias" : view<4096xf32>
+  %f2w_4 = command.parameter %w, "backbone.blocks.4.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_4 = command.parameter %w, "backbone.blocks.4.mlp.fc2.bias" : view<1024xf32>
+  %ls2_4 = command.parameter %w, "backbone.blocks.4.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_4, %n1b_4, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_4, %qkvb_4, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_4, %pb_4, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_4) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_4, %n2b_4, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_4, %f1b_4, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_4, %f2b_4, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_4) : (buffer, buffer, view<1024xf32>)
+  %n1w_5 = command.parameter %w, "backbone.blocks.5.norm1.weight" : view<1024xf32>
+  %n1b_5 = command.parameter %w, "backbone.blocks.5.norm1.bias" : view<1024xf32>
+  %qkvw_5 = command.parameter %w, "backbone.blocks.5.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_5 = command.parameter %w, "backbone.blocks.5.attn.qkv.bias" : view<3072xf32>
+  %pw_5 = command.parameter %w, "backbone.blocks.5.attn.proj.weight" : view<1024x1024xf32>
+  %pb_5 = command.parameter %w, "backbone.blocks.5.attn.proj.bias" : view<1024xf32>
+  %ls1_5 = command.parameter %w, "backbone.blocks.5.ls1.gamma" : view<1024xf32>
+  %n2w_5 = command.parameter %w, "backbone.blocks.5.norm2.weight" : view<1024xf32>
+  %n2b_5 = command.parameter %w, "backbone.blocks.5.norm2.bias" : view<1024xf32>
+  %f1w_5 = command.parameter %w, "backbone.blocks.5.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_5 = command.parameter %w, "backbone.blocks.5.mlp.fc1.bias" : view<4096xf32>
+  %f2w_5 = command.parameter %w, "backbone.blocks.5.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_5 = command.parameter %w, "backbone.blocks.5.mlp.fc2.bias" : view<1024xf32>
+  %ls2_5 = command.parameter %w, "backbone.blocks.5.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_5, %n1b_5, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_5, %qkvb_5, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_5, %pb_5, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_5) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_5, %n2b_5, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_5, %f1b_5, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_5, %f2b_5, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_5) : (buffer, buffer, view<1024xf32>)
+  %n1w_6 = command.parameter %w, "backbone.blocks.6.norm1.weight" : view<1024xf32>
+  %n1b_6 = command.parameter %w, "backbone.blocks.6.norm1.bias" : view<1024xf32>
+  %qkvw_6 = command.parameter %w, "backbone.blocks.6.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_6 = command.parameter %w, "backbone.blocks.6.attn.qkv.bias" : view<3072xf32>
+  %pw_6 = command.parameter %w, "backbone.blocks.6.attn.proj.weight" : view<1024x1024xf32>
+  %pb_6 = command.parameter %w, "backbone.blocks.6.attn.proj.bias" : view<1024xf32>
+  %ls1_6 = command.parameter %w, "backbone.blocks.6.ls1.gamma" : view<1024xf32>
+  %n2w_6 = command.parameter %w, "backbone.blocks.6.norm2.weight" : view<1024xf32>
+  %n2b_6 = command.parameter %w, "backbone.blocks.6.norm2.bias" : view<1024xf32>
+  %f1w_6 = command.parameter %w, "backbone.blocks.6.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_6 = command.parameter %w, "backbone.blocks.6.mlp.fc1.bias" : view<4096xf32>
+  %f2w_6 = command.parameter %w, "backbone.blocks.6.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_6 = command.parameter %w, "backbone.blocks.6.mlp.fc2.bias" : view<1024xf32>
+  %ls2_6 = command.parameter %w, "backbone.blocks.6.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_6, %n1b_6, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_6, %qkvb_6, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_6, %pb_6, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_6) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_6, %n2b_6, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_6, %f1b_6, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_6, %f2b_6, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_6) : (buffer, buffer, view<1024xf32>)
+  %n1w_7 = command.parameter %w, "backbone.blocks.7.norm1.weight" : view<1024xf32>
+  %n1b_7 = command.parameter %w, "backbone.blocks.7.norm1.bias" : view<1024xf32>
+  %qkvw_7 = command.parameter %w, "backbone.blocks.7.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_7 = command.parameter %w, "backbone.blocks.7.attn.qkv.bias" : view<3072xf32>
+  %pw_7 = command.parameter %w, "backbone.blocks.7.attn.proj.weight" : view<1024x1024xf32>
+  %pb_7 = command.parameter %w, "backbone.blocks.7.attn.proj.bias" : view<1024xf32>
+  %ls1_7 = command.parameter %w, "backbone.blocks.7.ls1.gamma" : view<1024xf32>
+  %n2w_7 = command.parameter %w, "backbone.blocks.7.norm2.weight" : view<1024xf32>
+  %n2b_7 = command.parameter %w, "backbone.blocks.7.norm2.bias" : view<1024xf32>
+  %f1w_7 = command.parameter %w, "backbone.blocks.7.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_7 = command.parameter %w, "backbone.blocks.7.mlp.fc1.bias" : view<4096xf32>
+  %f2w_7 = command.parameter %w, "backbone.blocks.7.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_7 = command.parameter %w, "backbone.blocks.7.mlp.fc2.bias" : view<1024xf32>
+  %ls2_7 = command.parameter %w, "backbone.blocks.7.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_7, %n1b_7, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_7, %qkvb_7, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_7, %pb_7, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_7) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_7, %n2b_7, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_7, %f1b_7, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_7, %f2b_7, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_7) : (buffer, buffer, view<1024xf32>)
+  %n1w_8 = command.parameter %w, "backbone.blocks.8.norm1.weight" : view<1024xf32>
+  %n1b_8 = command.parameter %w, "backbone.blocks.8.norm1.bias" : view<1024xf32>
+  %qkvw_8 = command.parameter %w, "backbone.blocks.8.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_8 = command.parameter %w, "backbone.blocks.8.attn.qkv.bias" : view<3072xf32>
+  %pw_8 = command.parameter %w, "backbone.blocks.8.attn.proj.weight" : view<1024x1024xf32>
+  %pb_8 = command.parameter %w, "backbone.blocks.8.attn.proj.bias" : view<1024xf32>
+  %ls1_8 = command.parameter %w, "backbone.blocks.8.ls1.gamma" : view<1024xf32>
+  %n2w_8 = command.parameter %w, "backbone.blocks.8.norm2.weight" : view<1024xf32>
+  %n2b_8 = command.parameter %w, "backbone.blocks.8.norm2.bias" : view<1024xf32>
+  %f1w_8 = command.parameter %w, "backbone.blocks.8.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_8 = command.parameter %w, "backbone.blocks.8.mlp.fc1.bias" : view<4096xf32>
+  %f2w_8 = command.parameter %w, "backbone.blocks.8.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_8 = command.parameter %w, "backbone.blocks.8.mlp.fc2.bias" : view<1024xf32>
+  %ls2_8 = command.parameter %w, "backbone.blocks.8.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_8, %n1b_8, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_8, %qkvb_8, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_8, %pb_8, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_8) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_8, %n2b_8, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_8, %f1b_8, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_8, %f2b_8, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_8) : (buffer, buffer, view<1024xf32>)
+  %n1w_9 = command.parameter %w, "backbone.blocks.9.norm1.weight" : view<1024xf32>
+  %n1b_9 = command.parameter %w, "backbone.blocks.9.norm1.bias" : view<1024xf32>
+  %qkvw_9 = command.parameter %w, "backbone.blocks.9.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_9 = command.parameter %w, "backbone.blocks.9.attn.qkv.bias" : view<3072xf32>
+  %pw_9 = command.parameter %w, "backbone.blocks.9.attn.proj.weight" : view<1024x1024xf32>
+  %pb_9 = command.parameter %w, "backbone.blocks.9.attn.proj.bias" : view<1024xf32>
+  %ls1_9 = command.parameter %w, "backbone.blocks.9.ls1.gamma" : view<1024xf32>
+  %n2w_9 = command.parameter %w, "backbone.blocks.9.norm2.weight" : view<1024xf32>
+  %n2b_9 = command.parameter %w, "backbone.blocks.9.norm2.bias" : view<1024xf32>
+  %f1w_9 = command.parameter %w, "backbone.blocks.9.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_9 = command.parameter %w, "backbone.blocks.9.mlp.fc1.bias" : view<4096xf32>
+  %f2w_9 = command.parameter %w, "backbone.blocks.9.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_9 = command.parameter %w, "backbone.blocks.9.mlp.fc2.bias" : view<1024xf32>
+  %ls2_9 = command.parameter %w, "backbone.blocks.9.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_9, %n1b_9, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_9, %qkvb_9, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_9, %pb_9, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_9) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_9, %n2b_9, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_9, %f1b_9, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_9, %f2b_9, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_9) : (buffer, buffer, view<1024xf32>)
+  %n1w_10 = command.parameter %w, "backbone.blocks.10.norm1.weight" : view<1024xf32>
+  %n1b_10 = command.parameter %w, "backbone.blocks.10.norm1.bias" : view<1024xf32>
+  %qkvw_10 = command.parameter %w, "backbone.blocks.10.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_10 = command.parameter %w, "backbone.blocks.10.attn.qkv.bias" : view<3072xf32>
+  %pw_10 = command.parameter %w, "backbone.blocks.10.attn.proj.weight" : view<1024x1024xf32>
+  %pb_10 = command.parameter %w, "backbone.blocks.10.attn.proj.bias" : view<1024xf32>
+  %ls1_10 = command.parameter %w, "backbone.blocks.10.ls1.gamma" : view<1024xf32>
+  %n2w_10 = command.parameter %w, "backbone.blocks.10.norm2.weight" : view<1024xf32>
+  %n2b_10 = command.parameter %w, "backbone.blocks.10.norm2.bias" : view<1024xf32>
+  %f1w_10 = command.parameter %w, "backbone.blocks.10.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_10 = command.parameter %w, "backbone.blocks.10.mlp.fc1.bias" : view<4096xf32>
+  %f2w_10 = command.parameter %w, "backbone.blocks.10.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_10 = command.parameter %w, "backbone.blocks.10.mlp.fc2.bias" : view<1024xf32>
+  %ls2_10 = command.parameter %w, "backbone.blocks.10.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_10, %n1b_10, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_10, %qkvb_10, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_10, %pb_10, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_10) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_10, %n2b_10, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_10, %f1b_10, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_10, %f2b_10, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_10) : (buffer, buffer, view<1024xf32>)
+  %n1w_11 = command.parameter %w, "backbone.blocks.11.norm1.weight" : view<1024xf32>
+  %n1b_11 = command.parameter %w, "backbone.blocks.11.norm1.bias" : view<1024xf32>
+  %qkvw_11 = command.parameter %w, "backbone.blocks.11.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_11 = command.parameter %w, "backbone.blocks.11.attn.qkv.bias" : view<3072xf32>
+  %pw_11 = command.parameter %w, "backbone.blocks.11.attn.proj.weight" : view<1024x1024xf32>
+  %pb_11 = command.parameter %w, "backbone.blocks.11.attn.proj.bias" : view<1024xf32>
+  %ls1_11 = command.parameter %w, "backbone.blocks.11.ls1.gamma" : view<1024xf32>
+  %n2w_11 = command.parameter %w, "backbone.blocks.11.norm2.weight" : view<1024xf32>
+  %n2b_11 = command.parameter %w, "backbone.blocks.11.norm2.bias" : view<1024xf32>
+  %f1w_11 = command.parameter %w, "backbone.blocks.11.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_11 = command.parameter %w, "backbone.blocks.11.mlp.fc1.bias" : view<4096xf32>
+  %f2w_11 = command.parameter %w, "backbone.blocks.11.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_11 = command.parameter %w, "backbone.blocks.11.mlp.fc2.bias" : view<1024xf32>
+  %ls2_11 = command.parameter %w, "backbone.blocks.11.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_11, %n1b_11, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_11, %qkvb_11, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_11, %pb_11, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_11) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_11, %n2b_11, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_11, %f1b_11, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_11, %f2b_11, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_11) : (buffer, buffer, view<1024xf32>)
+  %n1w_12 = command.parameter %w, "backbone.blocks.12.norm1.weight" : view<1024xf32>
+  %n1b_12 = command.parameter %w, "backbone.blocks.12.norm1.bias" : view<1024xf32>
+  %qkvw_12 = command.parameter %w, "backbone.blocks.12.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_12 = command.parameter %w, "backbone.blocks.12.attn.qkv.bias" : view<3072xf32>
+  %pw_12 = command.parameter %w, "backbone.blocks.12.attn.proj.weight" : view<1024x1024xf32>
+  %pb_12 = command.parameter %w, "backbone.blocks.12.attn.proj.bias" : view<1024xf32>
+  %ls1_12 = command.parameter %w, "backbone.blocks.12.ls1.gamma" : view<1024xf32>
+  %n2w_12 = command.parameter %w, "backbone.blocks.12.norm2.weight" : view<1024xf32>
+  %n2b_12 = command.parameter %w, "backbone.blocks.12.norm2.bias" : view<1024xf32>
+  %f1w_12 = command.parameter %w, "backbone.blocks.12.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_12 = command.parameter %w, "backbone.blocks.12.mlp.fc1.bias" : view<4096xf32>
+  %f2w_12 = command.parameter %w, "backbone.blocks.12.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_12 = command.parameter %w, "backbone.blocks.12.mlp.fc2.bias" : view<1024xf32>
+  %ls2_12 = command.parameter %w, "backbone.blocks.12.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_12, %n1b_12, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_12, %qkvb_12, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_12, %pb_12, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_12) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_12, %n2b_12, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_12, %f1b_12, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_12, %f2b_12, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_12) : (buffer, buffer, view<1024xf32>)
+  %n1w_13 = command.parameter %w, "backbone.blocks.13.norm1.weight" : view<1024xf32>
+  %n1b_13 = command.parameter %w, "backbone.blocks.13.norm1.bias" : view<1024xf32>
+  %qkvw_13 = command.parameter %w, "backbone.blocks.13.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_13 = command.parameter %w, "backbone.blocks.13.attn.qkv.bias" : view<3072xf32>
+  %pw_13 = command.parameter %w, "backbone.blocks.13.attn.proj.weight" : view<1024x1024xf32>
+  %pb_13 = command.parameter %w, "backbone.blocks.13.attn.proj.bias" : view<1024xf32>
+  %ls1_13 = command.parameter %w, "backbone.blocks.13.ls1.gamma" : view<1024xf32>
+  %n2w_13 = command.parameter %w, "backbone.blocks.13.norm2.weight" : view<1024xf32>
+  %n2b_13 = command.parameter %w, "backbone.blocks.13.norm2.bias" : view<1024xf32>
+  %f1w_13 = command.parameter %w, "backbone.blocks.13.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_13 = command.parameter %w, "backbone.blocks.13.mlp.fc1.bias" : view<4096xf32>
+  %f2w_13 = command.parameter %w, "backbone.blocks.13.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_13 = command.parameter %w, "backbone.blocks.13.mlp.fc2.bias" : view<1024xf32>
+  %ls2_13 = command.parameter %w, "backbone.blocks.13.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_13, %n1b_13, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_13, %qkvb_13, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_13, %pb_13, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_13) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_13, %n2b_13, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_13, %f1b_13, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_13, %f2b_13, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_13) : (buffer, buffer, view<1024xf32>)
+  %n1w_14 = command.parameter %w, "backbone.blocks.14.norm1.weight" : view<1024xf32>
+  %n1b_14 = command.parameter %w, "backbone.blocks.14.norm1.bias" : view<1024xf32>
+  %qkvw_14 = command.parameter %w, "backbone.blocks.14.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_14 = command.parameter %w, "backbone.blocks.14.attn.qkv.bias" : view<3072xf32>
+  %pw_14 = command.parameter %w, "backbone.blocks.14.attn.proj.weight" : view<1024x1024xf32>
+  %pb_14 = command.parameter %w, "backbone.blocks.14.attn.proj.bias" : view<1024xf32>
+  %ls1_14 = command.parameter %w, "backbone.blocks.14.ls1.gamma" : view<1024xf32>
+  %n2w_14 = command.parameter %w, "backbone.blocks.14.norm2.weight" : view<1024xf32>
+  %n2b_14 = command.parameter %w, "backbone.blocks.14.norm2.bias" : view<1024xf32>
+  %f1w_14 = command.parameter %w, "backbone.blocks.14.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_14 = command.parameter %w, "backbone.blocks.14.mlp.fc1.bias" : view<4096xf32>
+  %f2w_14 = command.parameter %w, "backbone.blocks.14.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_14 = command.parameter %w, "backbone.blocks.14.mlp.fc2.bias" : view<1024xf32>
+  %ls2_14 = command.parameter %w, "backbone.blocks.14.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_14, %n1b_14, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_14, %qkvb_14, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_14, %pb_14, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_14) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_14, %n2b_14, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_14, %f1b_14, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_14, %f2b_14, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_14) : (buffer, buffer, view<1024xf32>)
+  %n1w_15 = command.parameter %w, "backbone.blocks.15.norm1.weight" : view<1024xf32>
+  %n1b_15 = command.parameter %w, "backbone.blocks.15.norm1.bias" : view<1024xf32>
+  %qkvw_15 = command.parameter %w, "backbone.blocks.15.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_15 = command.parameter %w, "backbone.blocks.15.attn.qkv.bias" : view<3072xf32>
+  %pw_15 = command.parameter %w, "backbone.blocks.15.attn.proj.weight" : view<1024x1024xf32>
+  %pb_15 = command.parameter %w, "backbone.blocks.15.attn.proj.bias" : view<1024xf32>
+  %ls1_15 = command.parameter %w, "backbone.blocks.15.ls1.gamma" : view<1024xf32>
+  %n2w_15 = command.parameter %w, "backbone.blocks.15.norm2.weight" : view<1024xf32>
+  %n2b_15 = command.parameter %w, "backbone.blocks.15.norm2.bias" : view<1024xf32>
+  %f1w_15 = command.parameter %w, "backbone.blocks.15.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_15 = command.parameter %w, "backbone.blocks.15.mlp.fc1.bias" : view<4096xf32>
+  %f2w_15 = command.parameter %w, "backbone.blocks.15.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_15 = command.parameter %w, "backbone.blocks.15.mlp.fc2.bias" : view<1024xf32>
+  %ls2_15 = command.parameter %w, "backbone.blocks.15.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_15, %n1b_15, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_15, %qkvb_15, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_15, %pb_15, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_15) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_15, %n2b_15, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_15, %f1b_15, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_15, %f2b_15, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_15) : (buffer, buffer, view<1024xf32>)
+  %n1w_16 = command.parameter %w, "backbone.blocks.16.norm1.weight" : view<1024xf32>
+  %n1b_16 = command.parameter %w, "backbone.blocks.16.norm1.bias" : view<1024xf32>
+  %qkvw_16 = command.parameter %w, "backbone.blocks.16.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_16 = command.parameter %w, "backbone.blocks.16.attn.qkv.bias" : view<3072xf32>
+  %pw_16 = command.parameter %w, "backbone.blocks.16.attn.proj.weight" : view<1024x1024xf32>
+  %pb_16 = command.parameter %w, "backbone.blocks.16.attn.proj.bias" : view<1024xf32>
+  %ls1_16 = command.parameter %w, "backbone.blocks.16.ls1.gamma" : view<1024xf32>
+  %n2w_16 = command.parameter %w, "backbone.blocks.16.norm2.weight" : view<1024xf32>
+  %n2b_16 = command.parameter %w, "backbone.blocks.16.norm2.bias" : view<1024xf32>
+  %f1w_16 = command.parameter %w, "backbone.blocks.16.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_16 = command.parameter %w, "backbone.blocks.16.mlp.fc1.bias" : view<4096xf32>
+  %f2w_16 = command.parameter %w, "backbone.blocks.16.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_16 = command.parameter %w, "backbone.blocks.16.mlp.fc2.bias" : view<1024xf32>
+  %ls2_16 = command.parameter %w, "backbone.blocks.16.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_16, %n1b_16, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_16, %qkvb_16, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_16, %pb_16, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_16) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_16, %n2b_16, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_16, %f1b_16, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_16, %f2b_16, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_16) : (buffer, buffer, view<1024xf32>)
+  %n1w_17 = command.parameter %w, "backbone.blocks.17.norm1.weight" : view<1024xf32>
+  %n1b_17 = command.parameter %w, "backbone.blocks.17.norm1.bias" : view<1024xf32>
+  %qkvw_17 = command.parameter %w, "backbone.blocks.17.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_17 = command.parameter %w, "backbone.blocks.17.attn.qkv.bias" : view<3072xf32>
+  %pw_17 = command.parameter %w, "backbone.blocks.17.attn.proj.weight" : view<1024x1024xf32>
+  %pb_17 = command.parameter %w, "backbone.blocks.17.attn.proj.bias" : view<1024xf32>
+  %ls1_17 = command.parameter %w, "backbone.blocks.17.ls1.gamma" : view<1024xf32>
+  %n2w_17 = command.parameter %w, "backbone.blocks.17.norm2.weight" : view<1024xf32>
+  %n2b_17 = command.parameter %w, "backbone.blocks.17.norm2.bias" : view<1024xf32>
+  %f1w_17 = command.parameter %w, "backbone.blocks.17.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_17 = command.parameter %w, "backbone.blocks.17.mlp.fc1.bias" : view<4096xf32>
+  %f2w_17 = command.parameter %w, "backbone.blocks.17.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_17 = command.parameter %w, "backbone.blocks.17.mlp.fc2.bias" : view<1024xf32>
+  %ls2_17 = command.parameter %w, "backbone.blocks.17.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_17, %n1b_17, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_17, %qkvb_17, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_17, %pb_17, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_17) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_17, %n2b_17, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_17, %f1b_17, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_17, %f2b_17, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_17) : (buffer, buffer, view<1024xf32>)
+  %n1w_18 = command.parameter %w, "backbone.blocks.18.norm1.weight" : view<1024xf32>
+  %n1b_18 = command.parameter %w, "backbone.blocks.18.norm1.bias" : view<1024xf32>
+  %qkvw_18 = command.parameter %w, "backbone.blocks.18.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_18 = command.parameter %w, "backbone.blocks.18.attn.qkv.bias" : view<3072xf32>
+  %pw_18 = command.parameter %w, "backbone.blocks.18.attn.proj.weight" : view<1024x1024xf32>
+  %pb_18 = command.parameter %w, "backbone.blocks.18.attn.proj.bias" : view<1024xf32>
+  %ls1_18 = command.parameter %w, "backbone.blocks.18.ls1.gamma" : view<1024xf32>
+  %n2w_18 = command.parameter %w, "backbone.blocks.18.norm2.weight" : view<1024xf32>
+  %n2b_18 = command.parameter %w, "backbone.blocks.18.norm2.bias" : view<1024xf32>
+  %f1w_18 = command.parameter %w, "backbone.blocks.18.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_18 = command.parameter %w, "backbone.blocks.18.mlp.fc1.bias" : view<4096xf32>
+  %f2w_18 = command.parameter %w, "backbone.blocks.18.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_18 = command.parameter %w, "backbone.blocks.18.mlp.fc2.bias" : view<1024xf32>
+  %ls2_18 = command.parameter %w, "backbone.blocks.18.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_18, %n1b_18, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_18, %qkvb_18, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_18, %pb_18, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_18) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_18, %n2b_18, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_18, %f1b_18, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_18, %f2b_18, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_18) : (buffer, buffer, view<1024xf32>)
+  %n1w_19 = command.parameter %w, "backbone.blocks.19.norm1.weight" : view<1024xf32>
+  %n1b_19 = command.parameter %w, "backbone.blocks.19.norm1.bias" : view<1024xf32>
+  %qkvw_19 = command.parameter %w, "backbone.blocks.19.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_19 = command.parameter %w, "backbone.blocks.19.attn.qkv.bias" : view<3072xf32>
+  %pw_19 = command.parameter %w, "backbone.blocks.19.attn.proj.weight" : view<1024x1024xf32>
+  %pb_19 = command.parameter %w, "backbone.blocks.19.attn.proj.bias" : view<1024xf32>
+  %ls1_19 = command.parameter %w, "backbone.blocks.19.ls1.gamma" : view<1024xf32>
+  %n2w_19 = command.parameter %w, "backbone.blocks.19.norm2.weight" : view<1024xf32>
+  %n2b_19 = command.parameter %w, "backbone.blocks.19.norm2.bias" : view<1024xf32>
+  %f1w_19 = command.parameter %w, "backbone.blocks.19.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_19 = command.parameter %w, "backbone.blocks.19.mlp.fc1.bias" : view<4096xf32>
+  %f2w_19 = command.parameter %w, "backbone.blocks.19.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_19 = command.parameter %w, "backbone.blocks.19.mlp.fc2.bias" : view<1024xf32>
+  %ls2_19 = command.parameter %w, "backbone.blocks.19.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_19, %n1b_19, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_19, %qkvb_19, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_19, %pb_19, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_19) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_19, %n2b_19, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_19, %f1b_19, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_19, %f2b_19, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_19) : (buffer, buffer, view<1024xf32>)
+  %n1w_20 = command.parameter %w, "backbone.blocks.20.norm1.weight" : view<1024xf32>
+  %n1b_20 = command.parameter %w, "backbone.blocks.20.norm1.bias" : view<1024xf32>
+  %qkvw_20 = command.parameter %w, "backbone.blocks.20.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_20 = command.parameter %w, "backbone.blocks.20.attn.qkv.bias" : view<3072xf32>
+  %pw_20 = command.parameter %w, "backbone.blocks.20.attn.proj.weight" : view<1024x1024xf32>
+  %pb_20 = command.parameter %w, "backbone.blocks.20.attn.proj.bias" : view<1024xf32>
+  %ls1_20 = command.parameter %w, "backbone.blocks.20.ls1.gamma" : view<1024xf32>
+  %n2w_20 = command.parameter %w, "backbone.blocks.20.norm2.weight" : view<1024xf32>
+  %n2b_20 = command.parameter %w, "backbone.blocks.20.norm2.bias" : view<1024xf32>
+  %f1w_20 = command.parameter %w, "backbone.blocks.20.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_20 = command.parameter %w, "backbone.blocks.20.mlp.fc1.bias" : view<4096xf32>
+  %f2w_20 = command.parameter %w, "backbone.blocks.20.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_20 = command.parameter %w, "backbone.blocks.20.mlp.fc2.bias" : view<1024xf32>
+  %ls2_20 = command.parameter %w, "backbone.blocks.20.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_20, %n1b_20, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_20, %qkvb_20, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_20, %pb_20, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_20) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_20, %n2b_20, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_20, %f1b_20, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_20, %f2b_20, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_20) : (buffer, buffer, view<1024xf32>)
+  %prj_w_0 = command.parameter %w, "head.projects.0.weight" : view<1x512x1024xf32>
+  %prj_b_0 = command.parameter %w, "head.projects.0.bias" : view<512xf32>
+  kernel.launch @moge_ln_1024(%yes, %x, %bn_w, %bn_b, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c16](%c50, %c50, %c1024, %c512, %c1, %c0, %no, %no, %gp, %xn, %prj_w_0, %prj_b_0, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x512x1024xf32>, view<512xf32>, buffer, buffer)
+  %n1w_21 = command.parameter %w, "backbone.blocks.21.norm1.weight" : view<1024xf32>
+  %n1b_21 = command.parameter %w, "backbone.blocks.21.norm1.bias" : view<1024xf32>
+  %qkvw_21 = command.parameter %w, "backbone.blocks.21.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_21 = command.parameter %w, "backbone.blocks.21.attn.qkv.bias" : view<3072xf32>
+  %pw_21 = command.parameter %w, "backbone.blocks.21.attn.proj.weight" : view<1024x1024xf32>
+  %pb_21 = command.parameter %w, "backbone.blocks.21.attn.proj.bias" : view<1024xf32>
+  %ls1_21 = command.parameter %w, "backbone.blocks.21.ls1.gamma" : view<1024xf32>
+  %n2w_21 = command.parameter %w, "backbone.blocks.21.norm2.weight" : view<1024xf32>
+  %n2b_21 = command.parameter %w, "backbone.blocks.21.norm2.bias" : view<1024xf32>
+  %f1w_21 = command.parameter %w, "backbone.blocks.21.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_21 = command.parameter %w, "backbone.blocks.21.mlp.fc1.bias" : view<4096xf32>
+  %f2w_21 = command.parameter %w, "backbone.blocks.21.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_21 = command.parameter %w, "backbone.blocks.21.mlp.fc2.bias" : view<1024xf32>
+  %ls2_21 = command.parameter %w, "backbone.blocks.21.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_21, %n1b_21, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_21, %qkvb_21, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_21, %pb_21, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_21) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_21, %n2b_21, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_21, %f1b_21, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_21, %f2b_21, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_21) : (buffer, buffer, view<1024xf32>)
+  %prj_w_1 = command.parameter %w, "head.projects.1.weight" : view<1x512x1024xf32>
+  %prj_b_1 = command.parameter %w, "head.projects.1.bias" : view<512xf32>
+  kernel.launch @moge_ln_1024(%yes, %x, %bn_w, %bn_b, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c16](%c50, %c50, %c1024, %c512, %c1, %c0, %no, %yes, %gp, %xn, %prj_w_1, %prj_b_1, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x512x1024xf32>, view<512xf32>, buffer, buffer)
+  %n1w_22 = command.parameter %w, "backbone.blocks.22.norm1.weight" : view<1024xf32>
+  %n1b_22 = command.parameter %w, "backbone.blocks.22.norm1.bias" : view<1024xf32>
+  %qkvw_22 = command.parameter %w, "backbone.blocks.22.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_22 = command.parameter %w, "backbone.blocks.22.attn.qkv.bias" : view<3072xf32>
+  %pw_22 = command.parameter %w, "backbone.blocks.22.attn.proj.weight" : view<1024x1024xf32>
+  %pb_22 = command.parameter %w, "backbone.blocks.22.attn.proj.bias" : view<1024xf32>
+  %ls1_22 = command.parameter %w, "backbone.blocks.22.ls1.gamma" : view<1024xf32>
+  %n2w_22 = command.parameter %w, "backbone.blocks.22.norm2.weight" : view<1024xf32>
+  %n2b_22 = command.parameter %w, "backbone.blocks.22.norm2.bias" : view<1024xf32>
+  %f1w_22 = command.parameter %w, "backbone.blocks.22.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_22 = command.parameter %w, "backbone.blocks.22.mlp.fc1.bias" : view<4096xf32>
+  %f2w_22 = command.parameter %w, "backbone.blocks.22.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_22 = command.parameter %w, "backbone.blocks.22.mlp.fc2.bias" : view<1024xf32>
+  %ls2_22 = command.parameter %w, "backbone.blocks.22.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_22, %n1b_22, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_22, %qkvb_22, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_22, %pb_22, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_22) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_22, %n2b_22, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_22, %f1b_22, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_22, %f2b_22, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_22) : (buffer, buffer, view<1024xf32>)
+  %prj_w_2 = command.parameter %w, "head.projects.2.weight" : view<1x512x1024xf32>
+  %prj_b_2 = command.parameter %w, "head.projects.2.bias" : view<512xf32>
+  kernel.launch @moge_ln_1024(%yes, %x, %bn_w, %bn_b, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c16](%c50, %c50, %c1024, %c512, %c1, %c0, %no, %yes, %gp, %xn, %prj_w_2, %prj_b_2, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x512x1024xf32>, view<512xf32>, buffer, buffer)
+  %n1w_23 = command.parameter %w, "backbone.blocks.23.norm1.weight" : view<1024xf32>
+  %n1b_23 = command.parameter %w, "backbone.blocks.23.norm1.bias" : view<1024xf32>
+  %qkvw_23 = command.parameter %w, "backbone.blocks.23.attn.qkv.weight" : view<3072x1024xf32>
+  %qkvb_23 = command.parameter %w, "backbone.blocks.23.attn.qkv.bias" : view<3072xf32>
+  %pw_23 = command.parameter %w, "backbone.blocks.23.attn.proj.weight" : view<1024x1024xf32>
+  %pb_23 = command.parameter %w, "backbone.blocks.23.attn.proj.bias" : view<1024xf32>
+  %ls1_23 = command.parameter %w, "backbone.blocks.23.ls1.gamma" : view<1024xf32>
+  %n2w_23 = command.parameter %w, "backbone.blocks.23.norm2.weight" : view<1024xf32>
+  %n2b_23 = command.parameter %w, "backbone.blocks.23.norm2.bias" : view<1024xf32>
+  %f1w_23 = command.parameter %w, "backbone.blocks.23.mlp.fc1.weight" : view<4096x1024xf32>
+  %f1b_23 = command.parameter %w, "backbone.blocks.23.mlp.fc1.bias" : view<4096xf32>
+  %f2w_23 = command.parameter %w, "backbone.blocks.23.mlp.fc2.weight" : view<1024x4096xf32>
+  %f2b_23 = command.parameter %w, "backbone.blocks.23.mlp.fc2.bias" : view<1024xf32>
+  %ls2_23 = command.parameter %w, "backbone.blocks.23.ls2.gamma" : view<1024xf32>
+  kernel.launch @moge_ln_1024(%no, %x, %n1w_23, %n1b_23, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c48](%c2501, %c1024, %c3072, %yes, %xn, %qkvw_23, %qkvb_23, %qkv) : [index, index](index, index, index, i1, buffer, view<3072x1024xf32>, view<3072xf32>, buffer)
+  kernel.launch @moge_split_qkv(%qkv, %q, %k, %v) : (buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c313, %c16](%c2501, %c16, %q, %k, %v, %att) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c1024, %c1024, %yes, %att, %pw_23, %pb_23, %xn) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls1_23) : (buffer, buffer, view<1024xf32>)
+  kernel.launch @moge_ln_1024(%no, %x, %n2w_23, %n2b_23, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c64](%c2501, %c1024, %c4096, %yes, %xn, %f1w_23, %f1b_23, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @moge_gelu_4096(%mlp) : (buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c40, %c16](%c2501, %c4096, %c1024, %yes, %mlp, %f2w_23, %f2b_23, %xn) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @moge_ls_res(%x, %xn, %ls2_23) : (buffer, buffer, view<1024xf32>)
+  %prj_w_3 = command.parameter %w, "head.projects.3.weight" : view<1x512x1024xf32>
+  %prj_b_3 = command.parameter %w, "head.projects.3.bias" : view<512xf32>
+  kernel.launch @moge_ln_1024(%yes, %x, %bn_w, %bn_b, %xn) : (i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c16](%c50, %c50, %c1024, %c512, %c1, %c0, %no, %yes, %gp, %xn, %prj_w_3, %prj_b_3, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x512x1024xf32>, view<512xf32>, buffer, buffer)
+  %u0_npo = index.constant 10000 : index
+  %u0_ot1 = index.constant 8 : index
+  %u0_ot2 = index.constant 16 : index
+  %u0_ng2 = index.constant 16 : index
+  %u0_tw = command.parameter %w, "head.upsample_blocks.0.0.0.weight" : view<4x514x256xf32>
+  %u0_tb = command.parameter %w, "head.upsample_blocks.0.0.0.bias" : view<256xf32>
+  %u0_cw = command.parameter %w, "head.upsample_blocks.0.0.1.weight" : view<9x256x256xf32>
+  %u0_cb = command.parameter %w, "head.upsample_blocks.0.0.1.bias" : view<256xf32>
+  kernel.launch @moge_uv_convt2d[%gp, %u0_ot1](%c50, %c512, %c256, %gp, %h_a, %u0_tw, %u0_tb, %h_b) : [index, index](index, index, index, index, buffer, view<4x514x256xf32>, view<256xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u0_ot1](%c100, %c100, %c256, %c256, %c3, %c1, %no, %no, %gp, %h_b, %u0_cw, %u0_cb, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x256x256xf32>, view<256xf32>, buffer, buffer)
+  %u0r1_g0w = command.parameter %w, "head.upsample_blocks.0.1.layers.0.weight" : view<256xf32>
+  %u0r1_g0b = command.parameter %w, "head.upsample_blocks.0.1.layers.0.bias" : view<256xf32>
+  %u0r1_c2w = command.parameter %w, "head.upsample_blocks.0.1.layers.2.weight" : view<9x512x256xf32>
+  %u0r1_c2b = command.parameter %w, "head.upsample_blocks.0.1.layers.2.bias" : view<512xf32>
+  %u0r1_g3w = command.parameter %w, "head.upsample_blocks.0.1.layers.3.weight" : view<512xf32>
+  %u0r1_g3b = command.parameter %w, "head.upsample_blocks.0.1.layers.3.bias" : view<512xf32>
+  %u0r1_c5w = command.parameter %w, "head.upsample_blocks.0.1.layers.5.weight" : view<9x256x512xf32>
+  %u0r1_c5b = command.parameter %w, "head.upsample_blocks.0.1.layers.5.bias" : view<256xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u0_npo, %c256, %c1, %c1, %h_a, %u0r1_g0w, %u0r1_g0b, %h_b) : [index](index, index, index, index, buffer, view<256xf32>, view<256xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u0_ot2](%c100, %c100, %c256, %c512, %c3, %c1, %no, %no, %gp, %h_b, %u0r1_c2w, %u0r1_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x512x256xf32>, view<512xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u0_ng2](%u0_npo, %c512, %u0_ng2, %c1, %h_c, %u0r1_g3w, %u0r1_g3b, %h_b) : [index](index, index, index, index, buffer, view<512xf32>, view<512xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u0_ot1](%c100, %c100, %c512, %c256, %c3, %c1, %no, %yes, %gp, %h_b, %u0r1_c5w, %u0r1_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x256x512xf32>, view<256xf32>, buffer, buffer)
+  %u0r2_g0w = command.parameter %w, "head.upsample_blocks.0.2.layers.0.weight" : view<256xf32>
+  %u0r2_g0b = command.parameter %w, "head.upsample_blocks.0.2.layers.0.bias" : view<256xf32>
+  %u0r2_c2w = command.parameter %w, "head.upsample_blocks.0.2.layers.2.weight" : view<9x512x256xf32>
+  %u0r2_c2b = command.parameter %w, "head.upsample_blocks.0.2.layers.2.bias" : view<512xf32>
+  %u0r2_g3w = command.parameter %w, "head.upsample_blocks.0.2.layers.3.weight" : view<512xf32>
+  %u0r2_g3b = command.parameter %w, "head.upsample_blocks.0.2.layers.3.bias" : view<512xf32>
+  %u0r2_c5w = command.parameter %w, "head.upsample_blocks.0.2.layers.5.weight" : view<9x256x512xf32>
+  %u0r2_c5b = command.parameter %w, "head.upsample_blocks.0.2.layers.5.bias" : view<256xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u0_npo, %c256, %c1, %c1, %h_a, %u0r2_g0w, %u0r2_g0b, %h_b) : [index](index, index, index, index, buffer, view<256xf32>, view<256xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u0_ot2](%c100, %c100, %c256, %c512, %c3, %c1, %no, %no, %gp, %h_b, %u0r2_c2w, %u0r2_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x512x256xf32>, view<512xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u0_ng2](%u0_npo, %c512, %u0_ng2, %c1, %h_c, %u0r2_g3w, %u0r2_g3b, %h_b) : [index](index, index, index, index, buffer, view<512xf32>, view<512xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u0_ot1](%c100, %c100, %c512, %c256, %c3, %c1, %no, %yes, %gp, %h_b, %u0r2_c5w, %u0r2_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x256x512xf32>, view<256xf32>, buffer, buffer)
+  %u1_npo = index.constant 40000 : index
+  %u1_ot1 = index.constant 4 : index
+  %u1_ot2 = index.constant 8 : index
+  %u1_ng2 = index.constant 8 : index
+  %u1_tw = command.parameter %w, "head.upsample_blocks.1.0.0.weight" : view<4x258x128xf32>
+  %u1_tb = command.parameter %w, "head.upsample_blocks.1.0.0.bias" : view<128xf32>
+  %u1_cw = command.parameter %w, "head.upsample_blocks.1.0.1.weight" : view<9x128x128xf32>
+  %u1_cb = command.parameter %w, "head.upsample_blocks.1.0.1.bias" : view<128xf32>
+  kernel.launch @moge_uv_convt2d[%gp, %u1_ot1](%c100, %c256, %c128, %gp, %h_a, %u1_tw, %u1_tb, %h_b) : [index, index](index, index, index, index, buffer, view<4x258x128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u1_ot1](%c200, %c200, %c128, %c128, %c3, %c1, %no, %no, %gp, %h_b, %u1_cw, %u1_cb, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x128xf32>, view<128xf32>, buffer, buffer)
+  %u1r1_g0w = command.parameter %w, "head.upsample_blocks.1.1.layers.0.weight" : view<128xf32>
+  %u1r1_g0b = command.parameter %w, "head.upsample_blocks.1.1.layers.0.bias" : view<128xf32>
+  %u1r1_c2w = command.parameter %w, "head.upsample_blocks.1.1.layers.2.weight" : view<9x256x128xf32>
+  %u1r1_c2b = command.parameter %w, "head.upsample_blocks.1.1.layers.2.bias" : view<256xf32>
+  %u1r1_g3w = command.parameter %w, "head.upsample_blocks.1.1.layers.3.weight" : view<256xf32>
+  %u1r1_g3b = command.parameter %w, "head.upsample_blocks.1.1.layers.3.bias" : view<256xf32>
+  %u1r1_c5w = command.parameter %w, "head.upsample_blocks.1.1.layers.5.weight" : view<9x128x256xf32>
+  %u1r1_c5b = command.parameter %w, "head.upsample_blocks.1.1.layers.5.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u1_npo, %c128, %c1, %c1, %h_a, %u1r1_g0w, %u1r1_g0b, %h_b) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u1_ot2](%c200, %c200, %c128, %c256, %c3, %c1, %no, %no, %gp, %h_b, %u1r1_c2w, %u1r1_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x256x128xf32>, view<256xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u1_ng2](%u1_npo, %c256, %u1_ng2, %c1, %h_c, %u1r1_g3w, %u1r1_g3b, %h_b) : [index](index, index, index, index, buffer, view<256xf32>, view<256xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u1_ot1](%c200, %c200, %c256, %c128, %c3, %c1, %no, %yes, %gp, %h_b, %u1r1_c5w, %u1r1_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x256xf32>, view<128xf32>, buffer, buffer)
+  %u1r2_g0w = command.parameter %w, "head.upsample_blocks.1.2.layers.0.weight" : view<128xf32>
+  %u1r2_g0b = command.parameter %w, "head.upsample_blocks.1.2.layers.0.bias" : view<128xf32>
+  %u1r2_c2w = command.parameter %w, "head.upsample_blocks.1.2.layers.2.weight" : view<9x256x128xf32>
+  %u1r2_c2b = command.parameter %w, "head.upsample_blocks.1.2.layers.2.bias" : view<256xf32>
+  %u1r2_g3w = command.parameter %w, "head.upsample_blocks.1.2.layers.3.weight" : view<256xf32>
+  %u1r2_g3b = command.parameter %w, "head.upsample_blocks.1.2.layers.3.bias" : view<256xf32>
+  %u1r2_c5w = command.parameter %w, "head.upsample_blocks.1.2.layers.5.weight" : view<9x128x256xf32>
+  %u1r2_c5b = command.parameter %w, "head.upsample_blocks.1.2.layers.5.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u1_npo, %c128, %c1, %c1, %h_a, %u1r2_g0w, %u1r2_g0b, %h_b) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u1_ot2](%c200, %c200, %c128, %c256, %c3, %c1, %no, %no, %gp, %h_b, %u1r2_c2w, %u1r2_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x256x128xf32>, view<256xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u1_ng2](%u1_npo, %c256, %u1_ng2, %c1, %h_c, %u1r2_g3w, %u1r2_g3b, %h_b) : [index](index, index, index, index, buffer, view<256xf32>, view<256xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u1_ot1](%c200, %c200, %c256, %c128, %c3, %c1, %no, %yes, %gp, %h_b, %u1r2_c5w, %u1r2_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x256xf32>, view<128xf32>, buffer, buffer)
+  %u2_npo = index.constant 160000 : index
+  %u2_ot1 = index.constant 2 : index
+  %u2_ot2 = index.constant 4 : index
+  %u2_ng2 = index.constant 4 : index
+  %u2_tw = command.parameter %w, "head.upsample_blocks.2.0.0.weight" : view<4x130x64xf32>
+  %u2_tb = command.parameter %w, "head.upsample_blocks.2.0.0.bias" : view<64xf32>
+  %u2_cw = command.parameter %w, "head.upsample_blocks.2.0.1.weight" : view<9x64x64xf32>
+  %u2_cb = command.parameter %w, "head.upsample_blocks.2.0.1.bias" : view<64xf32>
+  kernel.launch @moge_uv_convt2d[%gp, %u2_ot1](%c200, %c128, %c64, %gp, %h_a, %u2_tw, %u2_tb, %h_b) : [index, index](index, index, index, index, buffer, view<4x130x64xf32>, view<64xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u2_ot1](%c400, %c400, %c64, %c64, %c3, %c1, %no, %no, %gp, %h_b, %u2_cw, %u2_cb, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x64x64xf32>, view<64xf32>, buffer, buffer)
+  %u2r1_g0w = command.parameter %w, "head.upsample_blocks.2.1.layers.0.weight" : view<64xf32>
+  %u2r1_g0b = command.parameter %w, "head.upsample_blocks.2.1.layers.0.bias" : view<64xf32>
+  %u2r1_c2w = command.parameter %w, "head.upsample_blocks.2.1.layers.2.weight" : view<9x128x64xf32>
+  %u2r1_c2b = command.parameter %w, "head.upsample_blocks.2.1.layers.2.bias" : view<128xf32>
+  %u2r1_g3w = command.parameter %w, "head.upsample_blocks.2.1.layers.3.weight" : view<128xf32>
+  %u2r1_g3b = command.parameter %w, "head.upsample_blocks.2.1.layers.3.bias" : view<128xf32>
+  %u2r1_c5w = command.parameter %w, "head.upsample_blocks.2.1.layers.5.weight" : view<9x64x128xf32>
+  %u2r1_c5b = command.parameter %w, "head.upsample_blocks.2.1.layers.5.bias" : view<64xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u2_npo, %c64, %c1, %c1, %h_a, %u2r1_g0w, %u2r1_g0b, %h_b) : [index](index, index, index, index, buffer, view<64xf32>, view<64xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u2_ot2](%c400, %c400, %c64, %c128, %c3, %c1, %no, %no, %gp, %h_b, %u2r1_c2w, %u2r1_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x64xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u2_ng2](%u2_npo, %c128, %u2_ng2, %c1, %h_c, %u2r1_g3w, %u2r1_g3b, %h_b) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u2_ot1](%c400, %c400, %c128, %c64, %c3, %c1, %no, %yes, %gp, %h_b, %u2r1_c5w, %u2r1_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x64x128xf32>, view<64xf32>, buffer, buffer)
+  %u2r2_g0w = command.parameter %w, "head.upsample_blocks.2.2.layers.0.weight" : view<64xf32>
+  %u2r2_g0b = command.parameter %w, "head.upsample_blocks.2.2.layers.0.bias" : view<64xf32>
+  %u2r2_c2w = command.parameter %w, "head.upsample_blocks.2.2.layers.2.weight" : view<9x128x64xf32>
+  %u2r2_c2b = command.parameter %w, "head.upsample_blocks.2.2.layers.2.bias" : view<128xf32>
+  %u2r2_g3w = command.parameter %w, "head.upsample_blocks.2.2.layers.3.weight" : view<128xf32>
+  %u2r2_g3b = command.parameter %w, "head.upsample_blocks.2.2.layers.3.bias" : view<128xf32>
+  %u2r2_c5w = command.parameter %w, "head.upsample_blocks.2.2.layers.5.weight" : view<9x64x128xf32>
+  %u2r2_c5b = command.parameter %w, "head.upsample_blocks.2.2.layers.5.bias" : view<64xf32>
+  kernel.launch @p3d_group_norm_2d[%c1](%u2_npo, %c64, %c1, %c1, %h_a, %u2r2_g0w, %u2r2_g0b, %h_b) : [index](index, index, index, index, buffer, view<64xf32>, view<64xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u2_ot2](%c400, %c400, %c64, %c128, %c3, %c1, %no, %no, %gp, %h_b, %u2r2_c2w, %u2r2_c2b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x64xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%u2_ng2](%u2_npo, %c128, %u2_ng2, %c1, %h_c, %u2r2_g3w, %u2r2_g3b, %h_b) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %u2_ot1](%c400, %c400, %c128, %c64, %c3, %c1, %no, %yes, %gp, %h_b, %u2r2_c5w, %u2r2_c5b, %h_a, %h_a) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x64x128xf32>, view<64xf32>, buffer, buffer)
+  kernel.launch @moge_append_uv_400[%gp](%gp, %h_a, %h_b) : [index](index, buffer, buffer)
+  %o00w = command.parameter %w, "head.output_block.0.0.weight" : view<9x32x66xf32>
+  %o00b = command.parameter %w, "head.output_block.0.0.bias" : view<32xf32>
+  %o02w = command.parameter %w, "head.output_block.0.2.weight" : view<1x3x32xf32>
+  %o02b = command.parameter %w, "head.output_block.0.2.bias" : view<3xf32>
+  %o10w = command.parameter %w, "head.output_block.1.0.weight" : view<9x32x66xf32>
+  %o10b = command.parameter %w, "head.output_block.1.0.bias" : view<32xf32>
+  %o12w = command.parameter %w, "head.output_block.1.2.weight" : view<1x1x32xf32>
+  %o12b = command.parameter %w, "head.output_block.1.2.bias" : view<1xf32>
+  kernel.launch @p3d_conv2d_pad[%gp, %c1](%c400, %c400, %c66, %c32, %c3, %c1, %yes, %no, %gp, %h_b, %o00w, %o00b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x32x66xf32>, view<32xf32>, buffer, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c1](%c400, %c400, %c32, %c3, %c1, %c0, %no, %no, %gp, %h_c, %o02w, %o02b, %pts, %pts) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x3x32xf32>, view<3xf32>, buffer, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c1](%c400, %c400, %c66, %c32, %c3, %c1, %yes, %no, %gp, %h_b, %o10w, %o10b, %h_c, %h_c) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x32x66xf32>, view<32xf32>, buffer, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c1](%c400, %c400, %c32, %c1, %c1, %c0, %no, %no, %gp, %h_c, %o12w, %o12b, %msk, %msk) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x1x32xf32>, view<1xf32>, buffer, buffer)
+  kernel.launch @moge_solve_fov_and_cam(%use_override_fov, %override_fov, %pts, %msk, %cam_buf) : (i1, f32, buffer, buffer, buffer)
+  command.return
+}
+
+// Full NAF (Apache-2.0) Guided 9x9 Neighborhood Feature Upsampler
+command.def public @p3d_naf_upsample(%s_in: index, %s_out: index, %hk: index) launch(%w: buffer, %img_01: buffer, %dinov3_f32: buffer, %hr_out: buffer) {
+  %no = scalar.constant false : i1
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c128 = index.constant 128 : index
+  %gp = index.constant 2048 : index
+  %np_in = index.mul %s_in, %s_in : index
+  %b_128 = index.constant 536870912 : offset
+  %b_256 = index.constant 1073741824 : offset
+  %b_k = index.constant 4194304 : offset
+  %ea = buffer.alloca<global> align(256) %b_128 : buffer
+  %eb = buffer.alloca<global> align(256) %b_128 : buffer
+  %sa = buffer.alloca<global> align(256) %b_128 : buffer
+  %sb = buffer.alloca<global> align(256) %b_128 : buffer
+  %q_map = buffer.alloca<global> align(256) %b_256 : buffer
+  %k_map = buffer.alloca<global> align(256) %b_k : buffer
+  %e0w = command.parameter %w, "image_encoder.encoder.0.weight" : view<1x128x3xf32>
+  %e0b = command.parameter %w, "image_encoder.encoder.0.bias" : view<128xf32>
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c3, %c128, %c1, %c0, %no, %no, %gp, %img_01, %e0w, %e0b, %ea, %ea) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x128x3xf32>, view<128xf32>, buffer, buffer)
+  %e1_n1w = command.parameter %w, "image_encoder.encoder.1.norm1.weight" : view<128xf32>
+  %e1_n1b = command.parameter %w, "image_encoder.encoder.1.norm1.bias" : view<128xf32>
+  %e1_c1w = command.parameter %w, "image_encoder.encoder.1.conv1.weight" : view<1x128x128xf32>
+  %e1_c1b = command.parameter %w, "image_encoder.encoder.1.conv1.bias" : view<128xf32>
+  %e1_n2w = command.parameter %w, "image_encoder.encoder.1.norm2.weight" : view<128xf32>
+  %e1_n2b = command.parameter %w, "image_encoder.encoder.1.norm2.bias" : view<128xf32>
+  %e1_c2w = command.parameter %w, "image_encoder.encoder.1.conv2.weight" : view<1x128x128xf32>
+  %e1_c2b = command.parameter %w, "image_encoder.encoder.1.conv2.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %ea, %e1_n1w, %e1_n1b, %eb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c1, %c0, %no, %no, %gp, %eb, %e1_c1w, %e1_c1b, %ea, %ea) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x128x128xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %ea, %e1_n2w, %e1_n2b, %eb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c1, %c0, %no, %no, %gp, %eb, %e1_c2w, %e1_c2b, %ea, %ea) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x128x128xf32>, view<128xf32>, buffer, buffer)
+  %e2_n1w = command.parameter %w, "image_encoder.encoder.2.norm1.weight" : view<128xf32>
+  %e2_n1b = command.parameter %w, "image_encoder.encoder.2.norm1.bias" : view<128xf32>
+  %e2_c1w = command.parameter %w, "image_encoder.encoder.2.conv1.weight" : view<1x128x128xf32>
+  %e2_c1b = command.parameter %w, "image_encoder.encoder.2.conv1.bias" : view<128xf32>
+  %e2_n2w = command.parameter %w, "image_encoder.encoder.2.norm2.weight" : view<128xf32>
+  %e2_n2b = command.parameter %w, "image_encoder.encoder.2.norm2.bias" : view<128xf32>
+  %e2_c2w = command.parameter %w, "image_encoder.encoder.2.conv2.weight" : view<1x128x128xf32>
+  %e2_c2b = command.parameter %w, "image_encoder.encoder.2.conv2.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %ea, %e2_n1w, %e2_n1b, %eb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c1, %c0, %no, %no, %gp, %eb, %e2_c1w, %e2_c1b, %ea, %ea) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x128x128xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %ea, %e2_n2w, %e2_n2b, %eb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c1, %c0, %no, %no, %gp, %eb, %e2_c2w, %e2_c2b, %ea, %ea) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<1x128x128xf32>, view<128xf32>, buffer, buffer)
+  %s0w = command.parameter %w, "image_encoder.sem_encoder.0.weight" : view<9x128x3xf32>
+  %s0b = command.parameter %w, "image_encoder.sem_encoder.0.bias" : view<128xf32>
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c3, %c128, %c3, %c2, %no, %no, %gp, %img_01, %s0w, %s0b, %sa, %sa) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x3xf32>, view<128xf32>, buffer, buffer)
+  %s1_n1w = command.parameter %w, "image_encoder.sem_encoder.1.norm1.weight" : view<128xf32>
+  %s1_n1b = command.parameter %w, "image_encoder.sem_encoder.1.norm1.bias" : view<128xf32>
+  %s1_c1w = command.parameter %w, "image_encoder.sem_encoder.1.conv1.weight" : view<9x128x128xf32>
+  %s1_c1b = command.parameter %w, "image_encoder.sem_encoder.1.conv1.bias" : view<128xf32>
+  %s1_n2w = command.parameter %w, "image_encoder.sem_encoder.1.norm2.weight" : view<128xf32>
+  %s1_n2b = command.parameter %w, "image_encoder.sem_encoder.1.norm2.bias" : view<128xf32>
+  %s1_c2w = command.parameter %w, "image_encoder.sem_encoder.1.conv2.weight" : view<9x128x128xf32>
+  %s1_c2b = command.parameter %w, "image_encoder.sem_encoder.1.conv2.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %sa, %s1_n1w, %s1_n1b, %sb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c3, %c2, %no, %no, %gp, %sb, %s1_c1w, %s1_c1b, %sa, %sa) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x128xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %sa, %s1_n2w, %s1_n2b, %sb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c3, %c2, %no, %no, %gp, %sb, %s1_c2w, %s1_c2b, %sa, %sa) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x128xf32>, view<128xf32>, buffer, buffer)
+  %s2_n1w = command.parameter %w, "image_encoder.sem_encoder.2.norm1.weight" : view<128xf32>
+  %s2_n1b = command.parameter %w, "image_encoder.sem_encoder.2.norm1.bias" : view<128xf32>
+  %s2_c1w = command.parameter %w, "image_encoder.sem_encoder.2.conv1.weight" : view<9x128x128xf32>
+  %s2_c1b = command.parameter %w, "image_encoder.sem_encoder.2.conv1.bias" : view<128xf32>
+  %s2_n2w = command.parameter %w, "image_encoder.sem_encoder.2.norm2.weight" : view<128xf32>
+  %s2_n2b = command.parameter %w, "image_encoder.sem_encoder.2.norm2.bias" : view<128xf32>
+  %s2_c2w = command.parameter %w, "image_encoder.sem_encoder.2.conv2.weight" : view<9x128x128xf32>
+  %s2_c2b = command.parameter %w, "image_encoder.sem_encoder.2.conv2.bias" : view<128xf32>
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %sa, %s2_n1w, %s2_n1b, %sb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c3, %c2, %no, %no, %gp, %sb, %s2_c1w, %s2_c1b, %sa, %sa) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x128xf32>, view<128xf32>, buffer, buffer)
+  kernel.launch @p3d_group_norm_2d[%c8](%np_in, %c128, %c8, %c2, %sa, %s2_n2w, %s2_n2b, %sb) : [index](index, index, index, index, buffer, view<128xf32>, view<128xf32>, buffer)
+  kernel.launch @p3d_conv2d_pad[%gp, %c4](%s_in, %s_in, %c128, %c128, %c3, %c2, %no, %no, %gp, %sb, %s2_c2w, %s2_c2b, %sa, %sa) : [index, index](index, index, index, index, index, index, i1, i1, index, buffer, view<9x128x128xf32>, view<128xf32>, buffer, buffer)
+  %per = command.parameter %w, "image_encoder.rope.periods" : view<16xf32>
+  kernel.launch @naf_concat_pool_rope[%gp](%s_in, %s_out, %gp, %ea, %sa, %per, %q_map) : [index](index, index, index, buffer, buffer, view<16xf32>, buffer)
+  kernel.launch @naf_avg_pool_k[%gp](%s_out, %hk, %gp, %q_map, %k_map) : [index](index, index, index, buffer, buffer)
+  kernel.launch @naf_cross_attn_9x9[%gp](%s_out, %hk, %gp, %q_map, %k_map, %dinov3_f32, %hr_out) : [index](index, index, index, buffer, buffer, buffer, buffer)
+  command.return
+}
