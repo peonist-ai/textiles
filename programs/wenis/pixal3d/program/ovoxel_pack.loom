@@ -1,0 +1,126 @@
+// O-Voxel GPU output packer & small metadata helpers shared by TRELLIS.2-4B and Pixal3D.
+target.decl @t3d_wave32
+
+// Copy meta[src_slot] -> meta[dst_slot] (e.g. save n_ss before 1024_cascade overwrites slot 0)
+kernel.def target(@t3d_wave32) @t3d_meta_copy() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%src_slot: index, %dst_slot: index, %meta_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %ss = index.assume %src_slot [ge(%src_slot, 0), lt(%src_slot, 32)] : index
+  %ds = index.assume %dst_slot [ge(%dst_slot, 0), lt(%dst_slot, 32)] : index
+  %mv = buffer.view %meta_buf[%origin] : buffer -> view<32xi32>
+  %v = view.load %mv[%ss] : view<32xi32> -> i32
+  view.store %v, %mv[%ds] : i32, view<32xi32>
+  kernel.return
+}
+
+// Pack final O-Voxel output buffer:
+//   byte 0..63: 16 x i32 header (magic=0x54334431, n_fine, out_res, max_fine, n_ss, n_slat, fov_bits, coord_conv, 0..0)
+//   byte 64 .. 64 + max_fine*12: fine_coords [max_fine, 3] i32 (first n_fine valid)
+//   byte 64 + max_fine*12 .. + max_fine*28: shape_feats7 [max_fine, 7] f32 (first n_fine valid)
+//   byte 64 + max_fine*40 .. + max_fine*24: tex_feats6 [max_fine, 6] f32 (first n_fine valid)
+kernel.def target(@t3d_wave32) @t3d_pack_ovoxel_output(%grid_w: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_w, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%max_fine: index, %out_res: index, %coord_conv: index, %has_cam: i1, %grid_w: index, %meta_buf: buffer, %cam_buf: buffer, %fine_coords: buffer, %shape_feats7: buffer, %tex_feats6: buffer, %out_ovoxel: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c256 = index.constant 256 : index
+
+  %mf = index.assume %max_fine [ge(%max_fine, 1024), le(%max_fine, 16777216)] : index
+  %gw = index.assume %grid_w [ge(%grid_w, 1), le(%grid_w, 65536)] : index
+  %mv = buffer.view %meta_buf[%origin] : buffer -> view<32xi32>
+  %n_slat_i = view.load %mv[0] : view<32xi32> -> i32
+  %n_fine_raw = view.load %mv[4] : view<32xi32> -> i32
+  %n_ss_i = view.load %mv[5] : view<32xi32> -> i32
+  %n_fine_x = index.cast %n_fine_raw : i32 to index
+  %ok_nf = index.cmp ule, %n_fine_x, %mf : index
+  %n_fine = scf.select %ok_nf, %n_fine_x, %mf : index
+
+  %wg = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %g0 = index.cmp eq, %wg, %c0 : index
+  %t0 = index.cmp eq, %tid, %c0 : index
+  %is_first = scalar.andi %g0, %t0 : i1
+  scf.if %is_first {
+    %hv = buffer.view %out_ovoxel[%origin] : buffer -> view<16xi32>
+    %magic = scalar.constant 1412645937 : i32
+    %nf_i = index.cast %n_fine : index to i32
+    %res_i = index.cast %out_res : index to i32
+    %mf_i = index.cast %mf : index to i32
+    %cc_i = index.cast %coord_conv : index to i32
+    %z32 = scalar.constant 0 : i32
+    %fov_bits = scf.if %has_cam -> (i32) {
+      %cv = buffer.view %cam_buf[%origin] : buffer -> view<8xf32>
+      %fov_f = view.load %cv[4] : view<8xf32> -> f32
+      %fb = scalar.bitcast %fov_f : f32 to i32
+      scf.yield %fb : i32
+    } else {
+      scf.yield %z32 : i32
+    }
+    view.store %magic, %hv[0] : i32, view<16xi32>
+    view.store %nf_i, %hv[1] : i32, view<16xi32>
+    view.store %res_i, %hv[2] : i32, view<16xi32>
+    view.store %mf_i, %hv[3] : i32, view<16xi32>
+    view.store %n_ss_i, %hv[4] : i32, view<16xi32>
+    view.store %n_slat_i, %hv[5] : i32, view<16xi32>
+    view.store %fov_bits, %hv[6] : i32, view<16xi32>
+    view.store %cc_i, %hv[7] : i32, view<16xi32>
+    %c8 = index.constant 8 : index
+    %c16 = index.constant 16 : index
+    scf.for %hi = [%c8 to %c16 step %c1] {
+      %hi_a = index.assume %hi [ge(%hi, 8), lt(%hi, 16)] : index
+      view.store %z32, %hv[%hi_a] : i32, view<16xi32>
+    }
+  }
+
+  %off_c = index.constant 64 : offset
+  %b12 = index.constant 12 : offset
+  %b40 = index.constant 40 : offset
+  %sc_bytes = index.scale %mf, %b12 : index, offset -> offset
+  %off_s = index.add %off_c, %sc_bytes : offset
+  %st_bytes = index.scale %mf, %b40 : index, offset -> offset
+  %off_t = index.add %off_c, %st_bytes : offset
+
+  %ic_v = buffer.view %fine_coords[%origin] : buffer -> view<16777216x3xi32>
+  %is_v = buffer.view %shape_feats7[%origin] : buffer -> view<16777216x7xf32>
+  %it_v = buffer.view %tex_feats6[%origin] : buffer -> view<16777216x6xf32>
+
+  %oc_v = buffer.view %out_ovoxel[%off_c] : buffer -> view<[%mf]x3xi32>
+  %os_v = buffer.view %out_ovoxel[%off_s] : buffer -> view<[%mf]x7xf32>
+  %ot_v = buffer.view %out_ovoxel[%off_t] : buffer -> view<[%mf]x6xf32>
+
+  %stride = index.mul %gw, %c256 : index
+  %start = index.madd %wg, %c256, %tid : index
+  scf.for %i = [%start to %n_fine step %stride] {
+    %ia = index.assume %i [ge(%i, 0), lt(%i, %mf)] : index
+    %ia16 = index.assume %i [ge(%i, 0), lt(%i, 16777216)] : index
+    %cx = view.load %ic_v[%ia16, 0] : view<16777216x3xi32> -> i32
+    %cy = view.load %ic_v[%ia16, 1] : view<16777216x3xi32> -> i32
+    %cz = view.load %ic_v[%ia16, 2] : view<16777216x3xi32> -> i32
+    view.store %cx, %oc_v[%ia, 0] : i32, view<[%mf]x3xi32>
+    view.store %cy, %oc_v[%ia, 1] : i32, view<[%mf]x3xi32>
+    view.store %cz, %oc_v[%ia, 2] : i32, view<[%mf]x3xi32>
+
+    scf.for %k = [%c0 to %c7 step %c1] {
+      %ka = index.assume %k [ge(%k, 0), lt(%k, 7)] : index
+      %sv = view.load %is_v[%ia16, %ka] : view<16777216x7xf32> -> f32
+      view.store %sv, %os_v[%ia, %ka] : f32, view<[%mf]x7xf32>
+    }
+    scf.for %k = [%c0 to %c6 step %c1] {
+      %ka = index.assume %k [ge(%k, 0), lt(%k, 6)] : index
+      %tv = view.load %it_v[%ia16, %ka] : view<16777216x6xf32> -> f32
+      view.store %tv, %ot_v[%ia, %ka] : f32, view<[%mf]x6xf32>
+    }
+  }
+  kernel.return
+}
