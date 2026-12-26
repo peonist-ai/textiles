@@ -1,0 +1,1893 @@
+// Stage 0B: DINOv3-ViT-L/16 Image Encoder (zero-copy facebook/dinov3-vitl16-pretrain-lvd1689m).
+// Supports both S=512 (32x32=1024 patches + 5 prefix = 1029 tokens) and S=1024 (64x64=4096 + 5 = 4101 tokens).
+// Exact math: ImageNet norm -> 16x16 stride-16 patch conv -> [CLS, 4 registers, patches]
+//          -> 24x (LN1 -> QKV + 2D axial half-split RoPE theta=100 -> 16x64 FlashAttn -> O * ls1 + res
+//                  -> LN2 -> up(4096) -> GELU(erf) -> down(1024) * ls2 + res)
+//          -> final non-affine LayerNorm(1024, eps=1e-5).
+
+target.decl @t3d_wave32
+
+kernel.decl @t3d_linear_64x64_f32(%ptiles: index, %ctiles: index) launch(%rows: index, %cin: index, %cout: index, %has_bias: i1, %in_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer)
+kernel.decl @t3d_flash_attn_d64_f32(%q_wgs: index, %heads: index) launch(%tokens: index, %heads: index, %query: buffer, %key: buffer, %value: buffer, %output: buffer)
+
+// 1. Copy CLS (1) + Register (4) tokens into out[0..4, 1024]
+kernel.def target(@t3d_wave32) @dinov3_copy_prefix() {
+  %c5 = index.constant 5 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%c5, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%ntok: index, %cls_tok: buffer, %reg_tok: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %nt_a = index.assume %ntok [ge(%ntok, 5)] : index
+  %tok_raw = kernel.workgroup.id<x> : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, 5)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 256)] : index
+  %col = index.mul %tid, %c4 : index
+  %ov = buffer.view %out_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %is_cls = index.cmp eq, %tok, %c0 : index
+  scf.if %is_cls {
+    %cv = buffer.view %cls_tok[%origin] : buffer -> view<1024xf32>
+    %v = vector.load %cv[%col] : view<1024xf32> -> vector<4xf32>
+    vector.store %v, %ov[%c0, %col] : vector<4xf32>, view<[%nt_a]x1024xf32>
+  } else {
+    %ri_raw = index.sub %tok, %c1 : index
+    %ri = index.assume %ri_raw [ge(%ri_raw, 0), lt(%ri_raw, 4)] : index
+    %rv = buffer.view %reg_tok[%origin] : buffer -> view<4x1024xf32>
+    %v = vector.load %rv[%ri, %col] : view<4x1024xf32> -> vector<4xf32>
+    vector.store %v, %ov[%tok, %col] : vector<4xf32>, view<[%nt_a]x1024xf32>
+  }
+  kernel.return
+}
+
+// 2. Patch Embedding: img_rgb_norm [S, S, 3] F32 (already ImageNet-normalized)
+//    * w [1024, 3, 16, 16] + bias [1024] -> out[5 + ph*Hp + pw, 1024] F32
+//    1 WG (256 threads, 4 channels/thread) per patch!
+kernel.def target(@t3d_wave32) @dinov3_patch_embed(%n_patches: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%n_patches, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%img_s: index, %ntok: index, %img_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c16 = index.constant 16 : index
+
+  %s_a = index.assume %img_s [ge(%img_s, 16), multiple_of(%img_s, 16)] : index
+  %nt_a = index.assume %ntok [ge(%ntok, 6)] : index
+  %hp = index.div %s_a, %c16 : index
+  %np = index.mul %hp, %hp : index
+  %patch_raw = kernel.workgroup.id<x> : index
+  %patch = index.assume %patch_raw [ge(%patch_raw, 0), lt(%patch_raw, %np)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 256)] : index
+  %ph = index.div %patch, %hp : index
+  %pw = index.rem %patch, %hp : index
+  %y0 = index.mul %ph, %c16 : index
+  %x0 = index.mul %pw, %c16 : index
+  %tok_raw = index.add %patch, %c5 : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 5), lt(%tok_raw, %nt_a)] : index
+
+  %iv = buffer.view %img_buf[%origin] : buffer -> view<[%s_a]x[%s_a]x3xf32>
+  %wv = buffer.view %w_buf[%origin] : buffer -> view<1024x3x16x16xf32>
+  %bv = buffer.view %b_buf[%origin] : buffer -> view<1024xf32>
+  %ov = buffer.view %out_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+
+  // Stage 16x16x3 patch (768 floats = 3 KB) into LDS once per WG!
+  %lds_b = index.constant 3072 : offset
+  %lds_buf = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %ps = buffer.view %lds_buf[%origin] : buffer -> view<3x16x16xf32>
+
+  %py = index.div %tid, %c16 : index
+  %px = index.rem %tid, %c16 : index
+  %gy_raw = index.add %y0, %py : index
+  %gx_raw = index.add %x0, %px : index
+  %gy = index.assume %gy_raw [ge(%gy_raw, 0), lt(%gy_raw, %s_a)] : index
+  %gx = index.assume %gx_raw [ge(%gx_raw, 0), lt(%gx_raw, %s_a)] : index
+  %p0 = view.load %iv[%gy, %gx, 0] : view<[%s_a]x[%s_a]x3xf32> -> f32
+  %p1 = view.load %iv[%gy, %gx, 1] : view<[%s_a]x[%s_a]x3xf32> -> f32
+  %p2 = view.load %iv[%gy, %gx, 2] : view<[%s_a]x[%s_a]x3xf32> -> f32
+  view.store %p0, %ps[0, %py, %px] : f32, view<3x16x16xf32>
+  view.store %p1, %ps[1, %py, %px] : f32, view<3x16x16xf32>
+  view.store %p2, %ps[2, %py, %px] : f32, view<3x16x16xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %co_base = index.mul %tid, %c4 : index
+  scf.for %dc = [%c0 to %c4 step %c1] unroll {
+    %co_raw = index.add %co_base, %dc : index
+    %co = index.assume %co_raw [ge(%co_raw, 0), lt(%co_raw, 1024)] : index
+    %b0 = view.load %bv[%co] : view<1024xf32> -> f32
+    %acc = scf.for %cc = [%c0 to %c3 step %c1](%s0 = %b0 : f32) -> (f32) {
+      %s1 = scf.for %ky = [%c0 to %c16 step %c1](%sy = %s0 : f32) -> (f32) {
+        %s2 = scf.for %kx = [%c0 to %c16 step %c1](%sx = %sy : f32) -> (f32) {
+          %pv = view.load %ps[%cc, %ky, %kx] : view<3x16x16xf32> -> f32
+          %wval = view.load %wv[%co, %cc, %ky, %kx] : view<1024x3x16x16xf32> -> f32
+          %pr = scalar.mulf %pv, %wval : f32
+          %nx = scalar.addf %sx, %pr : f32
+          scf.yield %nx : f32
+        }
+        scf.yield %s2 : f32
+      }
+      scf.yield %s1 : f32
+    }
+    view.store %acc, %ov[%tok, %co] : f32, view<[%nt_a]x1024xf32>
+  }
+  kernel.return
+}
+
+// 3. LayerNorm(1024, eps=1e-5, optional affine w & b) — 1 WG (128 threads, 8 floats/thread) per token
+kernel.def target(@t3d_wave32) @dinov3_ln_1024(%ntok: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%ntok, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%ntok: index, %affine: i1, %in_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %c512 = index.constant 512 : index
+  %nt_a = index.assume %ntok [ge(%ntok, 1)] : index
+  %row_raw = kernel.workgroup.id<x> : index
+  %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %nt_a)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 128)] : index
+  %col0 = index.mul %tid, %c4 : index
+  %col1 = index.add %col0, %c512 : index
+
+  %iv = buffer.view %in_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %ov = buffer.view %out_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %v0 = vector.load %iv[%row, %col0] : view<[%nt_a]x1024xf32> -> vector<4xf32>
+  %v1 = vector.load %iv[%row, %col1] : view<[%nt_a]x1024xf32> -> vector<4xf32>
+
+  %z0 = scalar.constant 0.0 : f32
+  %s0 = vector.reduce<addf> %v0, %z0 : vector<4xf32>, f32
+  %s1 = vector.reduce<addf> %v1, %z0 : vector<4xf32>, f32
+  %lsum = scalar.addf %s0, %s1 : f32
+  %tsum = kernel.workgroup.reduce<addf> %lsum : f32
+  %inv_n = scalar.constant 0.0009765625 : f32
+  %mean = scalar.mulf %tsum, %inv_n : f32
+  %mv = vector.splat %mean : vector<4xf32>
+
+  %d0 = vector.subf %v0, %mv : vector<4xf32>
+  %d1 = vector.subf %v1, %mv : vector<4xf32>
+  %q0 = vector.mulf %d0, %d0 : vector<4xf32>
+  %q1 = vector.mulf %d1, %d1 : vector<4xf32>
+  %sq0 = vector.reduce<addf> %q0, %z0 : vector<4xf32>, f32
+  %sq1 = vector.reduce<addf> %q1, %z0 : vector<4xf32>, f32
+  %lsq = scalar.addf %sq0, %sq1 : f32
+  %tsq = kernel.workgroup.reduce<addf> %lsq : f32
+  %var = scalar.mulf %tsq, %inv_n : f32
+  %eps = scalar.constant 1.0e-05 : f32
+  %ve = scalar.addf %var, %eps : f32
+  %inv_s = scalar.rsqrtf<afn> %ve : f32
+  %isv = vector.splat %inv_s : vector<4xf32>
+
+  %n0 = vector.mulf %d0, %isv : vector<4xf32>
+  %n1 = vector.mulf %d1, %isv : vector<4xf32>
+  %y0, %y1 = scf.if %affine -> (vector<4xf32>, vector<4xf32>) {
+    %wv = buffer.view %w_buf[%origin] : buffer -> view<1024xf32>
+    %bv = buffer.view %b_buf[%origin] : buffer -> view<1024xf32>
+    %w0 = vector.load %wv[%col0] : view<1024xf32> -> vector<4xf32>
+    %w1 = vector.load %wv[%col1] : view<1024xf32> -> vector<4xf32>
+    %b0 = vector.load %bv[%col0] : view<1024xf32> -> vector<4xf32>
+    %b1 = vector.load %bv[%col1] : view<1024xf32> -> vector<4xf32>
+    %m0 = vector.mulf %n0, %w0 : vector<4xf32>
+    %m1 = vector.mulf %n1, %w1 : vector<4xf32>
+    %r0 = vector.addf %m0, %b0 : vector<4xf32>
+    %r1 = vector.addf %m1, %b1 : vector<4xf32>
+    scf.yield %r0, %r1 : vector<4xf32>, vector<4xf32>
+  } else {
+    scf.yield %n0, %n1 : vector<4xf32>, vector<4xf32>
+  }
+  vector.store %y0, %ov[%row, %col0] : vector<4xf32>, view<[%nt_a]x1024xf32>
+  vector.store %y1, %ov[%row, %col1] : vector<4xf32>, view<[%nt_a]x1024xf32>
+  kernel.return
+}
+
+// 4. 2D Axial Half-Split RoPE (theta=100, quarter=16, 16 heads x 64) in-place on Q and K [Ntok, 1024] F32.
+//    Prefix tokens 0..4 are untouched; patch tokens 5..Ntok-1 get exact 2D (ch, cw) half-split rotation.
+kernel.def target(@t3d_wave32) @dinov3_rope_2d(%n_patches: index) {
+  %c16 = index.constant 16 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 32 : index
+  kernel.launch.config workgroups(%n_patches, %c16, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%hp: index, %ntok: index, %q_buf: buffer, %k_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c5 = index.constant 5 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+
+  %hp_a = index.assume %hp [ge(%hp, 1)] : index
+  %nt_a = index.assume %ntok [ge(%ntok, 6)] : index
+  %patch = kernel.workgroup.id<x> : index
+  %head_raw = kernel.workgroup.id<y> : index
+  %head = index.assume %head_raw [ge(%head_raw, 0), lt(%head_raw, 16)] : index
+  %j_raw = kernel.workitem.id<x> : index
+  %j = index.assume %j_raw [ge(%j_raw, 0), lt(%j_raw, 32)] : index
+  %tok_raw = index.add %patch, %c5 : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 5), lt(%tok_raw, %nt_a)] : index
+  %ph = index.div %patch, %hp_a : index
+  %pw = index.rem %patch, %hp_a : index
+
+  %ph_i = index.cast %ph : index to i32
+  %pw_i = index.cast %pw : index to i32
+  %hp_i = index.cast %hp_a : index to i32
+  %ph_f = scalar.uitofp %ph_i : i32 to f32
+  %pw_f = scalar.uitofp %pw_i : i32 to f32
+  %hp_f = scalar.uitofp %hp_i : i32 to f32
+  %half = scalar.constant 0.5 : f32
+  %two = scalar.constant 2.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %ph_c = scalar.addf %ph_f, %half : f32
+  %pw_c = scalar.addf %pw_f, %half : f32
+  %ph_n = scalar.divf %ph_c, %hp_f : f32
+  %pw_n = scalar.divf %pw_c, %hp_f : f32
+  %ph_2 = scalar.mulf %ph_n, %two : f32
+  %pw_2 = scalar.mulf %pw_n, %two : f32
+  %ch = scalar.subf %ph_2, %one : f32
+  %cw = scalar.subf %pw_2, %one : f32
+
+  %is_h = index.cmp ult, %j, %c16 : index
+  %k_idx = scf.select %is_h, %j, %j : index
+  %j_m16 = index.sub %j, %c16 : index
+  %freq_i = scf.select %is_h, %j, %j_m16 : index
+  %coord = scf.select %is_h, %ch, %cw : f32
+
+  %fi_i = index.cast %freq_i : index to i32
+  %fi_f = scalar.uitofp %fi_i : i32 to f32
+  %c16_f = scalar.constant 16.0 : f32
+  // -ln(100.0) = -4.605170185988092
+  %neg_ln100 = scalar.constant -4.605170185988092 : f32
+  %ratio = scalar.divf %fi_f, %c16_f : f32
+  %earg = scalar.mulf %neg_ln100, %ratio : f32
+  %inv_f = scalar.expf<afn> %earg : f32
+  %tau = scalar.constant 6.283185307179586 : f32
+  %ang0 = scalar.mulf %coord, %inv_f : f32
+  %ang = scalar.mulf %ang0, %tau : f32
+  %cs = scalar.cosf<afn> %ang : f32
+  %sn = scalar.sinf<afn> %ang : f32
+
+  %hb = index.mul %head, %c64 : index
+  %c_lo = index.add %hb, %j : index
+  %c_hi = index.add %c_lo, %c32 : index
+
+  %qv = buffer.view %q_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %kv = buffer.view %k_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %q0 = view.load %qv[%tok, %c_lo] : view<[%nt_a]x1024xf32> -> f32
+  %q1 = view.load %qv[%tok, %c_hi] : view<[%nt_a]x1024xf32> -> f32
+  %qc0 = scalar.mulf %q0, %cs : f32
+  %qs1 = scalar.mulf %q1, %sn : f32
+  %qr0 = scalar.subf %qc0, %qs1 : f32
+  %qc1 = scalar.mulf %q1, %cs : f32
+  %qs0 = scalar.mulf %q0, %sn : f32
+  %qr1 = scalar.addf %qc1, %qs0 : f32
+  view.store %qr0, %qv[%tok, %c_lo] : f32, view<[%nt_a]x1024xf32>
+  view.store %qr1, %qv[%tok, %c_hi] : f32, view<[%nt_a]x1024xf32>
+
+  %k0 = view.load %kv[%tok, %c_lo] : view<[%nt_a]x1024xf32> -> f32
+  %k1 = view.load %kv[%tok, %c_hi] : view<[%nt_a]x1024xf32> -> f32
+  %kc0 = scalar.mulf %k0, %cs : f32
+  %ks1 = scalar.mulf %k1, %sn : f32
+  %kr0 = scalar.subf %kc0, %ks1 : f32
+  %kc1 = scalar.mulf %k1, %cs : f32
+  %ks0 = scalar.mulf %k0, %sn : f32
+  %kr1 = scalar.addf %kc1, %ks0 : f32
+  view.store %kr0, %kv[%tok, %c_lo] : f32, view<[%nt_a]x1024xf32>
+  view.store %kr1, %kv[%tok, %c_hi] : f32, view<[%nt_a]x1024xf32>
+  kernel.return
+}
+
+// 5. LayerScale residual update: x[tok, c] += lambda[c] * h[tok, c] (1024 = 256 x vec4)
+kernel.def target(@t3d_wave32) @dinov3_ls_res(%ntok: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%ntok, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%ntok: index, %x_buf: buffer, %h_buf: buffer, %ls_buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %nt_a = index.assume %ntok [ge(%ntok, 1)] : index
+  %row_raw = kernel.workgroup.id<x> : index
+  %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %nt_a)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 256)] : index
+  %col = index.mul %tid, %c4 : index
+  %xv = buffer.view %x_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %hv = buffer.view %h_buf[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %lv = buffer.view %ls_buf[%origin] : buffer -> view<1024xf32>
+  %x = vector.load %xv[%row, %col] : view<[%nt_a]x1024xf32> -> vector<4xf32>
+  %h = vector.load %hv[%row, %col] : view<[%nt_a]x1024xf32> -> vector<4xf32>
+  %l = vector.load %lv[%col] : view<1024xf32> -> vector<4xf32>
+  %lh = vector.mulf %l, %h : vector<4xf32>
+  %y = vector.addf %x, %lh : vector<4xf32>
+  vector.store %y, %xv[%row, %col] : vector<4xf32>, view<[%nt_a]x1024xf32>
+  kernel.return
+}
+
+// 6. Exact erf GELU in-place on [ntok, 4096] F32 (4 WGs x 256 threads x 4 = 4096 per token)
+kernel.def target(@t3d_wave32) @dinov3_gelu_4096(%ntok: index) {
+  %c4 = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%ntok, %c4, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%ntok: index, %buf: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c1024 = index.constant 1024 : index
+  %nt_a = index.assume %ntok [ge(%ntok, 1)] : index
+  %row_raw = kernel.workgroup.id<x> : index
+  %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %nt_a)] : index
+  %grp_raw = kernel.workgroup.id<y> : index
+  %grp = index.assume %grp_raw [ge(%grp_raw, 0), lt(%grp_raw, 4)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 256)] : index
+  %gbase = index.mul %grp, %c1024 : index
+  %tbase = index.mul %tid, %c4 : index
+  %cbase = index.add %gbase, %tbase : index
+  %bv = buffer.view %buf[%origin] : buffer -> view<[%nt_a]x4096xf32>
+  %inv_s2 = scalar.constant 0.7071067811865475 : f32
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  scf.for %d = [%c0 to %c4 step %c1] unroll {
+    %col_raw = index.add %cbase, %d : index
+    %col = index.assume %col_raw [ge(%col_raw, 0), lt(%col_raw, 4096)] : index
+    %x = view.load %bv[%row, %col] : view<[%nt_a]x4096xf32> -> f32
+    %xs = scalar.mulf %x, %inv_s2 : f32
+    %er = scalar.erff %xs : f32
+    %op = scalar.addf %one, %er : f32
+    %hx = scalar.mulf %x, %half : f32
+    %y = scalar.mulf %hx, %op : f32
+    view.store %y, %bv[%row, %col] : f32, view<[%nt_a]x4096xf32>
+  }
+  kernel.return
+}
+
+// 7. Convert F32 [ntok, 1024] -> BF16 [ntok_pad, 1024] (zero-filling pad rows) for Flow DiT cross-attn
+kernel.def target(@t3d_wave32) @dinov3_f32_to_bf16(%ntok_pad: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%ntok_pad, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%ntok: index, %ntok_pad: index, %src_f32: buffer, %dst_bf16: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %nt_a = index.assume %ntok [ge(%ntok, 1)] : index
+  %ntp_a = index.assume %ntok_pad [ge(%ntok_pad, 1)] : index
+  %row_raw = kernel.workgroup.id<x> : index
+  %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %ntp_a)] : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_raw [ge(%tid_raw, 0), lt(%tid_raw, 256)] : index
+  %col = index.mul %tid, %c4 : index
+  %sv = buffer.view %src_f32[%origin] : buffer -> view<[%nt_a]x1024xf32>
+  %dv = buffer.view %dst_bf16[%origin] : buffer -> view<[%ntp_a]x1024xbf16>
+  %ok = index.cmp ult, %row, %nt_a : index
+  scf.if %ok {
+    %row_s = index.assume %row [ge(%row, 0), lt(%row, %nt_a)] : index
+    %vf = vector.load %sv[%row_s, %col] : view<[%nt_a]x1024xf32> -> vector<4xf32>
+    %vb = vector.fptrunc %vf : vector<4xf32> to vector<4xbf16>
+    vector.store %vb, %dv[%row, %col] : vector<4xbf16>, view<[%ntp_a]x1024xbf16>
+  } else {
+    %zb = vector.splatf 0.0 : vector<4xbf16>
+    vector.store %zb, %dv[%row, %col] : vector<4xbf16>, view<[%ntp_a]x1024xbf16>
+  }
+  kernel.return
+}
+
+// Full 24-block DINOv3-ViT-L/16 command at S=512 (ntok=1029, pad=1056)
+command.def public @t3d_dinov3_encode_512() launch(%w: buffer, %img_norm: buffer, %out_f32: buffer, %out_bf16: buffer) {
+  %c_s = index.constant 512 : index
+  %c_hp = index.constant 32 : index
+  %c_np = index.constant 1024 : index
+  %c_nt = index.constant 1029 : index
+  %c_ntp = index.constant 1056 : index
+  %c_pt = index.constant 17 : index
+  %c_qw = index.constant 129 : index
+  %c_h16 = index.constant 16 : index
+  %c_16 = index.constant 16 : index
+  %c_64 = index.constant 64 : index
+  %c_1024 = index.constant 1024 : index
+  %c_4096 = index.constant 4096 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %tok_b = index.constant 4214784 : offset
+  %mlp_b = index.constant 16859136 : offset
+  %x = buffer.alloca<global> align(256) %tok_b : buffer
+  %h = buffer.alloca<global> align(256) %tok_b : buffer
+  %q = buffer.alloca<global> align(256) %tok_b : buffer
+  %k = buffer.alloca<global> align(256) %tok_b : buffer
+  %v = buffer.alloca<global> align(256) %tok_b : buffer
+  %a = buffer.alloca<global> align(256) %tok_b : buffer
+  %mlp = buffer.alloca<global> align(256) %mlp_b : buffer
+  %cls_w = command.parameter %w, "embeddings.cls_token" : view<1x1x1024xf32>
+  %reg_w = command.parameter %w, "embeddings.register_tokens" : view<1x4x1024xf32>
+  %pe_w = command.parameter %w, "embeddings.patch_embeddings.weight" : view<1024x3x16x16xf32>
+  %pe_b = command.parameter %w, "embeddings.patch_embeddings.bias" : view<1024xf32>
+  kernel.launch @dinov3_copy_prefix(%c_nt, %cls_w, %reg_w, %x) : (index, view<1x1x1024xf32>, view<1x4x1024xf32>, buffer)
+  kernel.launch @dinov3_patch_embed[%c_np](%c_s, %c_nt, %img_norm, %pe_w, %pe_b, %x) : [index](index, index, buffer, view<1024x3x16x16xf32>, view<1024xf32>, buffer)
+  %n1w_0 = command.parameter %w, "layer.0.norm1.weight" : view<1024xf32>
+  %n1b_0 = command.parameter %w, "layer.0.norm1.bias" : view<1024xf32>
+  %qw_0 = command.parameter %w, "layer.0.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_0 = command.parameter %w, "layer.0.attention.q_proj.bias" : view<1024xf32>
+  %kw_0 = command.parameter %w, "layer.0.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_0 = command.parameter %w, "layer.0.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_0 = command.parameter %w, "layer.0.attention.v_proj.bias" : view<1024xf32>
+  %ow_0 = command.parameter %w, "layer.0.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_0 = command.parameter %w, "layer.0.attention.o_proj.bias" : view<1024xf32>
+  %ls1_0 = command.parameter %w, "layer.0.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_0 = command.parameter %w, "layer.0.norm2.weight" : view<1024xf32>
+  %n2b_0 = command.parameter %w, "layer.0.norm2.bias" : view<1024xf32>
+  %uw_0 = command.parameter %w, "layer.0.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_0 = command.parameter %w, "layer.0.mlp.up_proj.bias" : view<4096xf32>
+  %dw_0 = command.parameter %w, "layer.0.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_0 = command.parameter %w, "layer.0.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_0 = command.parameter %w, "layer.0.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_0, %n1b_0, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_0, %qb_0, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_0, %qb_0, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_0, %vb_0, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_0, %ob_0, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_0) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_0, %n2b_0, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_0, %ub_0, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_0, %db_0, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_0) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_1 = command.parameter %w, "layer.1.norm1.weight" : view<1024xf32>
+  %n1b_1 = command.parameter %w, "layer.1.norm1.bias" : view<1024xf32>
+  %qw_1 = command.parameter %w, "layer.1.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_1 = command.parameter %w, "layer.1.attention.q_proj.bias" : view<1024xf32>
+  %kw_1 = command.parameter %w, "layer.1.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_1 = command.parameter %w, "layer.1.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_1 = command.parameter %w, "layer.1.attention.v_proj.bias" : view<1024xf32>
+  %ow_1 = command.parameter %w, "layer.1.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_1 = command.parameter %w, "layer.1.attention.o_proj.bias" : view<1024xf32>
+  %ls1_1 = command.parameter %w, "layer.1.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_1 = command.parameter %w, "layer.1.norm2.weight" : view<1024xf32>
+  %n2b_1 = command.parameter %w, "layer.1.norm2.bias" : view<1024xf32>
+  %uw_1 = command.parameter %w, "layer.1.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_1 = command.parameter %w, "layer.1.mlp.up_proj.bias" : view<4096xf32>
+  %dw_1 = command.parameter %w, "layer.1.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_1 = command.parameter %w, "layer.1.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_1 = command.parameter %w, "layer.1.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_1, %n1b_1, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_1, %qb_1, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_1, %qb_1, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_1, %vb_1, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_1, %ob_1, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_1) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_1, %n2b_1, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_1, %ub_1, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_1, %db_1, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_1) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_2 = command.parameter %w, "layer.2.norm1.weight" : view<1024xf32>
+  %n1b_2 = command.parameter %w, "layer.2.norm1.bias" : view<1024xf32>
+  %qw_2 = command.parameter %w, "layer.2.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_2 = command.parameter %w, "layer.2.attention.q_proj.bias" : view<1024xf32>
+  %kw_2 = command.parameter %w, "layer.2.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_2 = command.parameter %w, "layer.2.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_2 = command.parameter %w, "layer.2.attention.v_proj.bias" : view<1024xf32>
+  %ow_2 = command.parameter %w, "layer.2.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_2 = command.parameter %w, "layer.2.attention.o_proj.bias" : view<1024xf32>
+  %ls1_2 = command.parameter %w, "layer.2.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_2 = command.parameter %w, "layer.2.norm2.weight" : view<1024xf32>
+  %n2b_2 = command.parameter %w, "layer.2.norm2.bias" : view<1024xf32>
+  %uw_2 = command.parameter %w, "layer.2.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_2 = command.parameter %w, "layer.2.mlp.up_proj.bias" : view<4096xf32>
+  %dw_2 = command.parameter %w, "layer.2.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_2 = command.parameter %w, "layer.2.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_2 = command.parameter %w, "layer.2.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_2, %n1b_2, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_2, %qb_2, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_2, %qb_2, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_2, %vb_2, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_2, %ob_2, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_2) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_2, %n2b_2, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_2, %ub_2, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_2, %db_2, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_2) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_3 = command.parameter %w, "layer.3.norm1.weight" : view<1024xf32>
+  %n1b_3 = command.parameter %w, "layer.3.norm1.bias" : view<1024xf32>
+  %qw_3 = command.parameter %w, "layer.3.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_3 = command.parameter %w, "layer.3.attention.q_proj.bias" : view<1024xf32>
+  %kw_3 = command.parameter %w, "layer.3.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_3 = command.parameter %w, "layer.3.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_3 = command.parameter %w, "layer.3.attention.v_proj.bias" : view<1024xf32>
+  %ow_3 = command.parameter %w, "layer.3.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_3 = command.parameter %w, "layer.3.attention.o_proj.bias" : view<1024xf32>
+  %ls1_3 = command.parameter %w, "layer.3.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_3 = command.parameter %w, "layer.3.norm2.weight" : view<1024xf32>
+  %n2b_3 = command.parameter %w, "layer.3.norm2.bias" : view<1024xf32>
+  %uw_3 = command.parameter %w, "layer.3.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_3 = command.parameter %w, "layer.3.mlp.up_proj.bias" : view<4096xf32>
+  %dw_3 = command.parameter %w, "layer.3.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_3 = command.parameter %w, "layer.3.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_3 = command.parameter %w, "layer.3.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_3, %n1b_3, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_3, %qb_3, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_3, %qb_3, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_3, %vb_3, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_3, %ob_3, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_3) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_3, %n2b_3, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_3, %ub_3, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_3, %db_3, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_3) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_4 = command.parameter %w, "layer.4.norm1.weight" : view<1024xf32>
+  %n1b_4 = command.parameter %w, "layer.4.norm1.bias" : view<1024xf32>
+  %qw_4 = command.parameter %w, "layer.4.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_4 = command.parameter %w, "layer.4.attention.q_proj.bias" : view<1024xf32>
+  %kw_4 = command.parameter %w, "layer.4.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_4 = command.parameter %w, "layer.4.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_4 = command.parameter %w, "layer.4.attention.v_proj.bias" : view<1024xf32>
+  %ow_4 = command.parameter %w, "layer.4.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_4 = command.parameter %w, "layer.4.attention.o_proj.bias" : view<1024xf32>
+  %ls1_4 = command.parameter %w, "layer.4.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_4 = command.parameter %w, "layer.4.norm2.weight" : view<1024xf32>
+  %n2b_4 = command.parameter %w, "layer.4.norm2.bias" : view<1024xf32>
+  %uw_4 = command.parameter %w, "layer.4.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_4 = command.parameter %w, "layer.4.mlp.up_proj.bias" : view<4096xf32>
+  %dw_4 = command.parameter %w, "layer.4.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_4 = command.parameter %w, "layer.4.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_4 = command.parameter %w, "layer.4.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_4, %n1b_4, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_4, %qb_4, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_4, %qb_4, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_4, %vb_4, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_4, %ob_4, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_4) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_4, %n2b_4, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_4, %ub_4, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_4, %db_4, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_4) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_5 = command.parameter %w, "layer.5.norm1.weight" : view<1024xf32>
+  %n1b_5 = command.parameter %w, "layer.5.norm1.bias" : view<1024xf32>
+  %qw_5 = command.parameter %w, "layer.5.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_5 = command.parameter %w, "layer.5.attention.q_proj.bias" : view<1024xf32>
+  %kw_5 = command.parameter %w, "layer.5.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_5 = command.parameter %w, "layer.5.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_5 = command.parameter %w, "layer.5.attention.v_proj.bias" : view<1024xf32>
+  %ow_5 = command.parameter %w, "layer.5.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_5 = command.parameter %w, "layer.5.attention.o_proj.bias" : view<1024xf32>
+  %ls1_5 = command.parameter %w, "layer.5.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_5 = command.parameter %w, "layer.5.norm2.weight" : view<1024xf32>
+  %n2b_5 = command.parameter %w, "layer.5.norm2.bias" : view<1024xf32>
+  %uw_5 = command.parameter %w, "layer.5.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_5 = command.parameter %w, "layer.5.mlp.up_proj.bias" : view<4096xf32>
+  %dw_5 = command.parameter %w, "layer.5.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_5 = command.parameter %w, "layer.5.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_5 = command.parameter %w, "layer.5.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_5, %n1b_5, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_5, %qb_5, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_5, %qb_5, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_5, %vb_5, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_5, %ob_5, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_5) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_5, %n2b_5, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_5, %ub_5, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_5, %db_5, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_5) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_6 = command.parameter %w, "layer.6.norm1.weight" : view<1024xf32>
+  %n1b_6 = command.parameter %w, "layer.6.norm1.bias" : view<1024xf32>
+  %qw_6 = command.parameter %w, "layer.6.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_6 = command.parameter %w, "layer.6.attention.q_proj.bias" : view<1024xf32>
+  %kw_6 = command.parameter %w, "layer.6.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_6 = command.parameter %w, "layer.6.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_6 = command.parameter %w, "layer.6.attention.v_proj.bias" : view<1024xf32>
+  %ow_6 = command.parameter %w, "layer.6.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_6 = command.parameter %w, "layer.6.attention.o_proj.bias" : view<1024xf32>
+  %ls1_6 = command.parameter %w, "layer.6.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_6 = command.parameter %w, "layer.6.norm2.weight" : view<1024xf32>
+  %n2b_6 = command.parameter %w, "layer.6.norm2.bias" : view<1024xf32>
+  %uw_6 = command.parameter %w, "layer.6.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_6 = command.parameter %w, "layer.6.mlp.up_proj.bias" : view<4096xf32>
+  %dw_6 = command.parameter %w, "layer.6.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_6 = command.parameter %w, "layer.6.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_6 = command.parameter %w, "layer.6.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_6, %n1b_6, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_6, %qb_6, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_6, %qb_6, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_6, %vb_6, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_6, %ob_6, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_6) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_6, %n2b_6, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_6, %ub_6, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_6, %db_6, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_6) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_7 = command.parameter %w, "layer.7.norm1.weight" : view<1024xf32>
+  %n1b_7 = command.parameter %w, "layer.7.norm1.bias" : view<1024xf32>
+  %qw_7 = command.parameter %w, "layer.7.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_7 = command.parameter %w, "layer.7.attention.q_proj.bias" : view<1024xf32>
+  %kw_7 = command.parameter %w, "layer.7.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_7 = command.parameter %w, "layer.7.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_7 = command.parameter %w, "layer.7.attention.v_proj.bias" : view<1024xf32>
+  %ow_7 = command.parameter %w, "layer.7.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_7 = command.parameter %w, "layer.7.attention.o_proj.bias" : view<1024xf32>
+  %ls1_7 = command.parameter %w, "layer.7.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_7 = command.parameter %w, "layer.7.norm2.weight" : view<1024xf32>
+  %n2b_7 = command.parameter %w, "layer.7.norm2.bias" : view<1024xf32>
+  %uw_7 = command.parameter %w, "layer.7.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_7 = command.parameter %w, "layer.7.mlp.up_proj.bias" : view<4096xf32>
+  %dw_7 = command.parameter %w, "layer.7.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_7 = command.parameter %w, "layer.7.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_7 = command.parameter %w, "layer.7.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_7, %n1b_7, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_7, %qb_7, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_7, %qb_7, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_7, %vb_7, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_7, %ob_7, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_7) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_7, %n2b_7, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_7, %ub_7, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_7, %db_7, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_7) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_8 = command.parameter %w, "layer.8.norm1.weight" : view<1024xf32>
+  %n1b_8 = command.parameter %w, "layer.8.norm1.bias" : view<1024xf32>
+  %qw_8 = command.parameter %w, "layer.8.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_8 = command.parameter %w, "layer.8.attention.q_proj.bias" : view<1024xf32>
+  %kw_8 = command.parameter %w, "layer.8.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_8 = command.parameter %w, "layer.8.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_8 = command.parameter %w, "layer.8.attention.v_proj.bias" : view<1024xf32>
+  %ow_8 = command.parameter %w, "layer.8.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_8 = command.parameter %w, "layer.8.attention.o_proj.bias" : view<1024xf32>
+  %ls1_8 = command.parameter %w, "layer.8.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_8 = command.parameter %w, "layer.8.norm2.weight" : view<1024xf32>
+  %n2b_8 = command.parameter %w, "layer.8.norm2.bias" : view<1024xf32>
+  %uw_8 = command.parameter %w, "layer.8.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_8 = command.parameter %w, "layer.8.mlp.up_proj.bias" : view<4096xf32>
+  %dw_8 = command.parameter %w, "layer.8.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_8 = command.parameter %w, "layer.8.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_8 = command.parameter %w, "layer.8.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_8, %n1b_8, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_8, %qb_8, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_8, %qb_8, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_8, %vb_8, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_8, %ob_8, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_8) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_8, %n2b_8, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_8, %ub_8, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_8, %db_8, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_8) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_9 = command.parameter %w, "layer.9.norm1.weight" : view<1024xf32>
+  %n1b_9 = command.parameter %w, "layer.9.norm1.bias" : view<1024xf32>
+  %qw_9 = command.parameter %w, "layer.9.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_9 = command.parameter %w, "layer.9.attention.q_proj.bias" : view<1024xf32>
+  %kw_9 = command.parameter %w, "layer.9.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_9 = command.parameter %w, "layer.9.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_9 = command.parameter %w, "layer.9.attention.v_proj.bias" : view<1024xf32>
+  %ow_9 = command.parameter %w, "layer.9.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_9 = command.parameter %w, "layer.9.attention.o_proj.bias" : view<1024xf32>
+  %ls1_9 = command.parameter %w, "layer.9.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_9 = command.parameter %w, "layer.9.norm2.weight" : view<1024xf32>
+  %n2b_9 = command.parameter %w, "layer.9.norm2.bias" : view<1024xf32>
+  %uw_9 = command.parameter %w, "layer.9.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_9 = command.parameter %w, "layer.9.mlp.up_proj.bias" : view<4096xf32>
+  %dw_9 = command.parameter %w, "layer.9.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_9 = command.parameter %w, "layer.9.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_9 = command.parameter %w, "layer.9.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_9, %n1b_9, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_9, %qb_9, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_9, %qb_9, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_9, %vb_9, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_9, %ob_9, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_9) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_9, %n2b_9, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_9, %ub_9, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_9, %db_9, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_9) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_10 = command.parameter %w, "layer.10.norm1.weight" : view<1024xf32>
+  %n1b_10 = command.parameter %w, "layer.10.norm1.bias" : view<1024xf32>
+  %qw_10 = command.parameter %w, "layer.10.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_10 = command.parameter %w, "layer.10.attention.q_proj.bias" : view<1024xf32>
+  %kw_10 = command.parameter %w, "layer.10.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_10 = command.parameter %w, "layer.10.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_10 = command.parameter %w, "layer.10.attention.v_proj.bias" : view<1024xf32>
+  %ow_10 = command.parameter %w, "layer.10.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_10 = command.parameter %w, "layer.10.attention.o_proj.bias" : view<1024xf32>
+  %ls1_10 = command.parameter %w, "layer.10.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_10 = command.parameter %w, "layer.10.norm2.weight" : view<1024xf32>
+  %n2b_10 = command.parameter %w, "layer.10.norm2.bias" : view<1024xf32>
+  %uw_10 = command.parameter %w, "layer.10.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_10 = command.parameter %w, "layer.10.mlp.up_proj.bias" : view<4096xf32>
+  %dw_10 = command.parameter %w, "layer.10.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_10 = command.parameter %w, "layer.10.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_10 = command.parameter %w, "layer.10.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_10, %n1b_10, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_10, %qb_10, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_10, %qb_10, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_10, %vb_10, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_10, %ob_10, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_10) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_10, %n2b_10, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_10, %ub_10, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_10, %db_10, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_10) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_11 = command.parameter %w, "layer.11.norm1.weight" : view<1024xf32>
+  %n1b_11 = command.parameter %w, "layer.11.norm1.bias" : view<1024xf32>
+  %qw_11 = command.parameter %w, "layer.11.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_11 = command.parameter %w, "layer.11.attention.q_proj.bias" : view<1024xf32>
+  %kw_11 = command.parameter %w, "layer.11.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_11 = command.parameter %w, "layer.11.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_11 = command.parameter %w, "layer.11.attention.v_proj.bias" : view<1024xf32>
+  %ow_11 = command.parameter %w, "layer.11.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_11 = command.parameter %w, "layer.11.attention.o_proj.bias" : view<1024xf32>
+  %ls1_11 = command.parameter %w, "layer.11.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_11 = command.parameter %w, "layer.11.norm2.weight" : view<1024xf32>
+  %n2b_11 = command.parameter %w, "layer.11.norm2.bias" : view<1024xf32>
+  %uw_11 = command.parameter %w, "layer.11.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_11 = command.parameter %w, "layer.11.mlp.up_proj.bias" : view<4096xf32>
+  %dw_11 = command.parameter %w, "layer.11.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_11 = command.parameter %w, "layer.11.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_11 = command.parameter %w, "layer.11.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_11, %n1b_11, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_11, %qb_11, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_11, %qb_11, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_11, %vb_11, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_11, %ob_11, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_11) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_11, %n2b_11, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_11, %ub_11, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_11, %db_11, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_11) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_12 = command.parameter %w, "layer.12.norm1.weight" : view<1024xf32>
+  %n1b_12 = command.parameter %w, "layer.12.norm1.bias" : view<1024xf32>
+  %qw_12 = command.parameter %w, "layer.12.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_12 = command.parameter %w, "layer.12.attention.q_proj.bias" : view<1024xf32>
+  %kw_12 = command.parameter %w, "layer.12.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_12 = command.parameter %w, "layer.12.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_12 = command.parameter %w, "layer.12.attention.v_proj.bias" : view<1024xf32>
+  %ow_12 = command.parameter %w, "layer.12.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_12 = command.parameter %w, "layer.12.attention.o_proj.bias" : view<1024xf32>
+  %ls1_12 = command.parameter %w, "layer.12.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_12 = command.parameter %w, "layer.12.norm2.weight" : view<1024xf32>
+  %n2b_12 = command.parameter %w, "layer.12.norm2.bias" : view<1024xf32>
+  %uw_12 = command.parameter %w, "layer.12.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_12 = command.parameter %w, "layer.12.mlp.up_proj.bias" : view<4096xf32>
+  %dw_12 = command.parameter %w, "layer.12.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_12 = command.parameter %w, "layer.12.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_12 = command.parameter %w, "layer.12.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_12, %n1b_12, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_12, %qb_12, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_12, %qb_12, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_12, %vb_12, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_12, %ob_12, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_12) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_12, %n2b_12, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_12, %ub_12, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_12, %db_12, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_12) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_13 = command.parameter %w, "layer.13.norm1.weight" : view<1024xf32>
+  %n1b_13 = command.parameter %w, "layer.13.norm1.bias" : view<1024xf32>
+  %qw_13 = command.parameter %w, "layer.13.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_13 = command.parameter %w, "layer.13.attention.q_proj.bias" : view<1024xf32>
+  %kw_13 = command.parameter %w, "layer.13.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_13 = command.parameter %w, "layer.13.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_13 = command.parameter %w, "layer.13.attention.v_proj.bias" : view<1024xf32>
+  %ow_13 = command.parameter %w, "layer.13.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_13 = command.parameter %w, "layer.13.attention.o_proj.bias" : view<1024xf32>
+  %ls1_13 = command.parameter %w, "layer.13.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_13 = command.parameter %w, "layer.13.norm2.weight" : view<1024xf32>
+  %n2b_13 = command.parameter %w, "layer.13.norm2.bias" : view<1024xf32>
+  %uw_13 = command.parameter %w, "layer.13.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_13 = command.parameter %w, "layer.13.mlp.up_proj.bias" : view<4096xf32>
+  %dw_13 = command.parameter %w, "layer.13.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_13 = command.parameter %w, "layer.13.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_13 = command.parameter %w, "layer.13.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_13, %n1b_13, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_13, %qb_13, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_13, %qb_13, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_13, %vb_13, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_13, %ob_13, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_13) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_13, %n2b_13, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_13, %ub_13, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_13, %db_13, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_13) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_14 = command.parameter %w, "layer.14.norm1.weight" : view<1024xf32>
+  %n1b_14 = command.parameter %w, "layer.14.norm1.bias" : view<1024xf32>
+  %qw_14 = command.parameter %w, "layer.14.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_14 = command.parameter %w, "layer.14.attention.q_proj.bias" : view<1024xf32>
+  %kw_14 = command.parameter %w, "layer.14.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_14 = command.parameter %w, "layer.14.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_14 = command.parameter %w, "layer.14.attention.v_proj.bias" : view<1024xf32>
+  %ow_14 = command.parameter %w, "layer.14.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_14 = command.parameter %w, "layer.14.attention.o_proj.bias" : view<1024xf32>
+  %ls1_14 = command.parameter %w, "layer.14.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_14 = command.parameter %w, "layer.14.norm2.weight" : view<1024xf32>
+  %n2b_14 = command.parameter %w, "layer.14.norm2.bias" : view<1024xf32>
+  %uw_14 = command.parameter %w, "layer.14.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_14 = command.parameter %w, "layer.14.mlp.up_proj.bias" : view<4096xf32>
+  %dw_14 = command.parameter %w, "layer.14.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_14 = command.parameter %w, "layer.14.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_14 = command.parameter %w, "layer.14.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_14, %n1b_14, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_14, %qb_14, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_14, %qb_14, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_14, %vb_14, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_14, %ob_14, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_14) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_14, %n2b_14, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_14, %ub_14, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_14, %db_14, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_14) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_15 = command.parameter %w, "layer.15.norm1.weight" : view<1024xf32>
+  %n1b_15 = command.parameter %w, "layer.15.norm1.bias" : view<1024xf32>
+  %qw_15 = command.parameter %w, "layer.15.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_15 = command.parameter %w, "layer.15.attention.q_proj.bias" : view<1024xf32>
+  %kw_15 = command.parameter %w, "layer.15.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_15 = command.parameter %w, "layer.15.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_15 = command.parameter %w, "layer.15.attention.v_proj.bias" : view<1024xf32>
+  %ow_15 = command.parameter %w, "layer.15.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_15 = command.parameter %w, "layer.15.attention.o_proj.bias" : view<1024xf32>
+  %ls1_15 = command.parameter %w, "layer.15.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_15 = command.parameter %w, "layer.15.norm2.weight" : view<1024xf32>
+  %n2b_15 = command.parameter %w, "layer.15.norm2.bias" : view<1024xf32>
+  %uw_15 = command.parameter %w, "layer.15.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_15 = command.parameter %w, "layer.15.mlp.up_proj.bias" : view<4096xf32>
+  %dw_15 = command.parameter %w, "layer.15.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_15 = command.parameter %w, "layer.15.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_15 = command.parameter %w, "layer.15.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_15, %n1b_15, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_15, %qb_15, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_15, %qb_15, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_15, %vb_15, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_15, %ob_15, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_15) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_15, %n2b_15, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_15, %ub_15, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_15, %db_15, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_15) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_16 = command.parameter %w, "layer.16.norm1.weight" : view<1024xf32>
+  %n1b_16 = command.parameter %w, "layer.16.norm1.bias" : view<1024xf32>
+  %qw_16 = command.parameter %w, "layer.16.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_16 = command.parameter %w, "layer.16.attention.q_proj.bias" : view<1024xf32>
+  %kw_16 = command.parameter %w, "layer.16.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_16 = command.parameter %w, "layer.16.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_16 = command.parameter %w, "layer.16.attention.v_proj.bias" : view<1024xf32>
+  %ow_16 = command.parameter %w, "layer.16.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_16 = command.parameter %w, "layer.16.attention.o_proj.bias" : view<1024xf32>
+  %ls1_16 = command.parameter %w, "layer.16.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_16 = command.parameter %w, "layer.16.norm2.weight" : view<1024xf32>
+  %n2b_16 = command.parameter %w, "layer.16.norm2.bias" : view<1024xf32>
+  %uw_16 = command.parameter %w, "layer.16.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_16 = command.parameter %w, "layer.16.mlp.up_proj.bias" : view<4096xf32>
+  %dw_16 = command.parameter %w, "layer.16.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_16 = command.parameter %w, "layer.16.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_16 = command.parameter %w, "layer.16.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_16, %n1b_16, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_16, %qb_16, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_16, %qb_16, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_16, %vb_16, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_16, %ob_16, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_16) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_16, %n2b_16, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_16, %ub_16, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_16, %db_16, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_16) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_17 = command.parameter %w, "layer.17.norm1.weight" : view<1024xf32>
+  %n1b_17 = command.parameter %w, "layer.17.norm1.bias" : view<1024xf32>
+  %qw_17 = command.parameter %w, "layer.17.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_17 = command.parameter %w, "layer.17.attention.q_proj.bias" : view<1024xf32>
+  %kw_17 = command.parameter %w, "layer.17.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_17 = command.parameter %w, "layer.17.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_17 = command.parameter %w, "layer.17.attention.v_proj.bias" : view<1024xf32>
+  %ow_17 = command.parameter %w, "layer.17.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_17 = command.parameter %w, "layer.17.attention.o_proj.bias" : view<1024xf32>
+  %ls1_17 = command.parameter %w, "layer.17.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_17 = command.parameter %w, "layer.17.norm2.weight" : view<1024xf32>
+  %n2b_17 = command.parameter %w, "layer.17.norm2.bias" : view<1024xf32>
+  %uw_17 = command.parameter %w, "layer.17.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_17 = command.parameter %w, "layer.17.mlp.up_proj.bias" : view<4096xf32>
+  %dw_17 = command.parameter %w, "layer.17.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_17 = command.parameter %w, "layer.17.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_17 = command.parameter %w, "layer.17.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_17, %n1b_17, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_17, %qb_17, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_17, %qb_17, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_17, %vb_17, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_17, %ob_17, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_17) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_17, %n2b_17, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_17, %ub_17, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_17, %db_17, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_17) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_18 = command.parameter %w, "layer.18.norm1.weight" : view<1024xf32>
+  %n1b_18 = command.parameter %w, "layer.18.norm1.bias" : view<1024xf32>
+  %qw_18 = command.parameter %w, "layer.18.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_18 = command.parameter %w, "layer.18.attention.q_proj.bias" : view<1024xf32>
+  %kw_18 = command.parameter %w, "layer.18.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_18 = command.parameter %w, "layer.18.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_18 = command.parameter %w, "layer.18.attention.v_proj.bias" : view<1024xf32>
+  %ow_18 = command.parameter %w, "layer.18.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_18 = command.parameter %w, "layer.18.attention.o_proj.bias" : view<1024xf32>
+  %ls1_18 = command.parameter %w, "layer.18.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_18 = command.parameter %w, "layer.18.norm2.weight" : view<1024xf32>
+  %n2b_18 = command.parameter %w, "layer.18.norm2.bias" : view<1024xf32>
+  %uw_18 = command.parameter %w, "layer.18.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_18 = command.parameter %w, "layer.18.mlp.up_proj.bias" : view<4096xf32>
+  %dw_18 = command.parameter %w, "layer.18.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_18 = command.parameter %w, "layer.18.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_18 = command.parameter %w, "layer.18.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_18, %n1b_18, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_18, %qb_18, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_18, %qb_18, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_18, %vb_18, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_18, %ob_18, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_18) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_18, %n2b_18, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_18, %ub_18, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_18, %db_18, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_18) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_19 = command.parameter %w, "layer.19.norm1.weight" : view<1024xf32>
+  %n1b_19 = command.parameter %w, "layer.19.norm1.bias" : view<1024xf32>
+  %qw_19 = command.parameter %w, "layer.19.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_19 = command.parameter %w, "layer.19.attention.q_proj.bias" : view<1024xf32>
+  %kw_19 = command.parameter %w, "layer.19.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_19 = command.parameter %w, "layer.19.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_19 = command.parameter %w, "layer.19.attention.v_proj.bias" : view<1024xf32>
+  %ow_19 = command.parameter %w, "layer.19.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_19 = command.parameter %w, "layer.19.attention.o_proj.bias" : view<1024xf32>
+  %ls1_19 = command.parameter %w, "layer.19.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_19 = command.parameter %w, "layer.19.norm2.weight" : view<1024xf32>
+  %n2b_19 = command.parameter %w, "layer.19.norm2.bias" : view<1024xf32>
+  %uw_19 = command.parameter %w, "layer.19.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_19 = command.parameter %w, "layer.19.mlp.up_proj.bias" : view<4096xf32>
+  %dw_19 = command.parameter %w, "layer.19.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_19 = command.parameter %w, "layer.19.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_19 = command.parameter %w, "layer.19.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_19, %n1b_19, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_19, %qb_19, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_19, %qb_19, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_19, %vb_19, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_19, %ob_19, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_19) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_19, %n2b_19, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_19, %ub_19, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_19, %db_19, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_19) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_20 = command.parameter %w, "layer.20.norm1.weight" : view<1024xf32>
+  %n1b_20 = command.parameter %w, "layer.20.norm1.bias" : view<1024xf32>
+  %qw_20 = command.parameter %w, "layer.20.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_20 = command.parameter %w, "layer.20.attention.q_proj.bias" : view<1024xf32>
+  %kw_20 = command.parameter %w, "layer.20.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_20 = command.parameter %w, "layer.20.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_20 = command.parameter %w, "layer.20.attention.v_proj.bias" : view<1024xf32>
+  %ow_20 = command.parameter %w, "layer.20.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_20 = command.parameter %w, "layer.20.attention.o_proj.bias" : view<1024xf32>
+  %ls1_20 = command.parameter %w, "layer.20.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_20 = command.parameter %w, "layer.20.norm2.weight" : view<1024xf32>
+  %n2b_20 = command.parameter %w, "layer.20.norm2.bias" : view<1024xf32>
+  %uw_20 = command.parameter %w, "layer.20.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_20 = command.parameter %w, "layer.20.mlp.up_proj.bias" : view<4096xf32>
+  %dw_20 = command.parameter %w, "layer.20.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_20 = command.parameter %w, "layer.20.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_20 = command.parameter %w, "layer.20.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_20, %n1b_20, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_20, %qb_20, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_20, %qb_20, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_20, %vb_20, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_20, %ob_20, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_20) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_20, %n2b_20, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_20, %ub_20, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_20, %db_20, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_20) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_21 = command.parameter %w, "layer.21.norm1.weight" : view<1024xf32>
+  %n1b_21 = command.parameter %w, "layer.21.norm1.bias" : view<1024xf32>
+  %qw_21 = command.parameter %w, "layer.21.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_21 = command.parameter %w, "layer.21.attention.q_proj.bias" : view<1024xf32>
+  %kw_21 = command.parameter %w, "layer.21.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_21 = command.parameter %w, "layer.21.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_21 = command.parameter %w, "layer.21.attention.v_proj.bias" : view<1024xf32>
+  %ow_21 = command.parameter %w, "layer.21.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_21 = command.parameter %w, "layer.21.attention.o_proj.bias" : view<1024xf32>
+  %ls1_21 = command.parameter %w, "layer.21.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_21 = command.parameter %w, "layer.21.norm2.weight" : view<1024xf32>
+  %n2b_21 = command.parameter %w, "layer.21.norm2.bias" : view<1024xf32>
+  %uw_21 = command.parameter %w, "layer.21.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_21 = command.parameter %w, "layer.21.mlp.up_proj.bias" : view<4096xf32>
+  %dw_21 = command.parameter %w, "layer.21.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_21 = command.parameter %w, "layer.21.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_21 = command.parameter %w, "layer.21.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_21, %n1b_21, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_21, %qb_21, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_21, %qb_21, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_21, %vb_21, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_21, %ob_21, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_21) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_21, %n2b_21, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_21, %ub_21, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_21, %db_21, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_21) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_22 = command.parameter %w, "layer.22.norm1.weight" : view<1024xf32>
+  %n1b_22 = command.parameter %w, "layer.22.norm1.bias" : view<1024xf32>
+  %qw_22 = command.parameter %w, "layer.22.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_22 = command.parameter %w, "layer.22.attention.q_proj.bias" : view<1024xf32>
+  %kw_22 = command.parameter %w, "layer.22.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_22 = command.parameter %w, "layer.22.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_22 = command.parameter %w, "layer.22.attention.v_proj.bias" : view<1024xf32>
+  %ow_22 = command.parameter %w, "layer.22.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_22 = command.parameter %w, "layer.22.attention.o_proj.bias" : view<1024xf32>
+  %ls1_22 = command.parameter %w, "layer.22.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_22 = command.parameter %w, "layer.22.norm2.weight" : view<1024xf32>
+  %n2b_22 = command.parameter %w, "layer.22.norm2.bias" : view<1024xf32>
+  %uw_22 = command.parameter %w, "layer.22.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_22 = command.parameter %w, "layer.22.mlp.up_proj.bias" : view<4096xf32>
+  %dw_22 = command.parameter %w, "layer.22.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_22 = command.parameter %w, "layer.22.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_22 = command.parameter %w, "layer.22.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_22, %n1b_22, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_22, %qb_22, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_22, %qb_22, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_22, %vb_22, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_22, %ob_22, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_22) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_22, %n2b_22, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_22, %ub_22, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_22, %db_22, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_22) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_23 = command.parameter %w, "layer.23.norm1.weight" : view<1024xf32>
+  %n1b_23 = command.parameter %w, "layer.23.norm1.bias" : view<1024xf32>
+  %qw_23 = command.parameter %w, "layer.23.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_23 = command.parameter %w, "layer.23.attention.q_proj.bias" : view<1024xf32>
+  %kw_23 = command.parameter %w, "layer.23.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_23 = command.parameter %w, "layer.23.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_23 = command.parameter %w, "layer.23.attention.v_proj.bias" : view<1024xf32>
+  %ow_23 = command.parameter %w, "layer.23.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_23 = command.parameter %w, "layer.23.attention.o_proj.bias" : view<1024xf32>
+  %ls1_23 = command.parameter %w, "layer.23.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_23 = command.parameter %w, "layer.23.norm2.weight" : view<1024xf32>
+  %n2b_23 = command.parameter %w, "layer.23.norm2.bias" : view<1024xf32>
+  %uw_23 = command.parameter %w, "layer.23.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_23 = command.parameter %w, "layer.23.mlp.up_proj.bias" : view<4096xf32>
+  %dw_23 = command.parameter %w, "layer.23.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_23 = command.parameter %w, "layer.23.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_23 = command.parameter %w, "layer.23.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_23, %n1b_23, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_23, %qb_23, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_23, %qb_23, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_23, %vb_23, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_23, %ob_23, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_23) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_23, %n2b_23, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_23, %ub_23, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_23, %db_23, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_23) : [index](index, buffer, buffer, view<1024xf32>)
+  // Final non-affine LayerNorm(1024, eps=1e-5) matching DinoV3FeatureExtractor
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %no, %x, %pe_b, %pe_b, %out_f32) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_f32_to_bf16[%c_ntp](%c_nt, %c_ntp, %out_f32, %out_bf16) : [index](index, index, buffer, buffer)
+  command.return
+}
+
+// Full 24-block DINOv3-ViT-L/16 command at S=1024 (ntok=4101, pad=4128)
+command.def public @t3d_dinov3_encode_1024() launch(%w: buffer, %img_norm: buffer, %out_f32: buffer, %out_bf16: buffer) {
+  %c_s = index.constant 1024 : index
+  %c_hp = index.constant 64 : index
+  %c_np = index.constant 4096 : index
+  %c_nt = index.constant 4101 : index
+  %c_ntp = index.constant 4128 : index
+  %c_pt = index.constant 65 : index
+  %c_qw = index.constant 513 : index
+  %c_h16 = index.constant 16 : index
+  %c_16 = index.constant 16 : index
+  %c_64 = index.constant 64 : index
+  %c_1024 = index.constant 1024 : index
+  %c_4096 = index.constant 4096 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %tok_b = index.constant 16797696 : offset
+  %mlp_b = index.constant 67190784 : offset
+  %x = buffer.alloca<global> align(256) %tok_b : buffer
+  %h = buffer.alloca<global> align(256) %tok_b : buffer
+  %q = buffer.alloca<global> align(256) %tok_b : buffer
+  %k = buffer.alloca<global> align(256) %tok_b : buffer
+  %v = buffer.alloca<global> align(256) %tok_b : buffer
+  %a = buffer.alloca<global> align(256) %tok_b : buffer
+  %mlp = buffer.alloca<global> align(256) %mlp_b : buffer
+  %cls_w = command.parameter %w, "embeddings.cls_token" : view<1x1x1024xf32>
+  %reg_w = command.parameter %w, "embeddings.register_tokens" : view<1x4x1024xf32>
+  %pe_w = command.parameter %w, "embeddings.patch_embeddings.weight" : view<1024x3x16x16xf32>
+  %pe_b = command.parameter %w, "embeddings.patch_embeddings.bias" : view<1024xf32>
+  kernel.launch @dinov3_copy_prefix(%c_nt, %cls_w, %reg_w, %x) : (index, view<1x1x1024xf32>, view<1x4x1024xf32>, buffer)
+  kernel.launch @dinov3_patch_embed[%c_np](%c_s, %c_nt, %img_norm, %pe_w, %pe_b, %x) : [index](index, index, buffer, view<1024x3x16x16xf32>, view<1024xf32>, buffer)
+  %n1w_0 = command.parameter %w, "layer.0.norm1.weight" : view<1024xf32>
+  %n1b_0 = command.parameter %w, "layer.0.norm1.bias" : view<1024xf32>
+  %qw_0 = command.parameter %w, "layer.0.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_0 = command.parameter %w, "layer.0.attention.q_proj.bias" : view<1024xf32>
+  %kw_0 = command.parameter %w, "layer.0.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_0 = command.parameter %w, "layer.0.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_0 = command.parameter %w, "layer.0.attention.v_proj.bias" : view<1024xf32>
+  %ow_0 = command.parameter %w, "layer.0.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_0 = command.parameter %w, "layer.0.attention.o_proj.bias" : view<1024xf32>
+  %ls1_0 = command.parameter %w, "layer.0.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_0 = command.parameter %w, "layer.0.norm2.weight" : view<1024xf32>
+  %n2b_0 = command.parameter %w, "layer.0.norm2.bias" : view<1024xf32>
+  %uw_0 = command.parameter %w, "layer.0.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_0 = command.parameter %w, "layer.0.mlp.up_proj.bias" : view<4096xf32>
+  %dw_0 = command.parameter %w, "layer.0.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_0 = command.parameter %w, "layer.0.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_0 = command.parameter %w, "layer.0.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_0, %n1b_0, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_0, %qb_0, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_0, %qb_0, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_0, %vb_0, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_0, %ob_0, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_0) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_0, %n2b_0, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_0, %ub_0, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_0, %db_0, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_0) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_1 = command.parameter %w, "layer.1.norm1.weight" : view<1024xf32>
+  %n1b_1 = command.parameter %w, "layer.1.norm1.bias" : view<1024xf32>
+  %qw_1 = command.parameter %w, "layer.1.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_1 = command.parameter %w, "layer.1.attention.q_proj.bias" : view<1024xf32>
+  %kw_1 = command.parameter %w, "layer.1.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_1 = command.parameter %w, "layer.1.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_1 = command.parameter %w, "layer.1.attention.v_proj.bias" : view<1024xf32>
+  %ow_1 = command.parameter %w, "layer.1.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_1 = command.parameter %w, "layer.1.attention.o_proj.bias" : view<1024xf32>
+  %ls1_1 = command.parameter %w, "layer.1.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_1 = command.parameter %w, "layer.1.norm2.weight" : view<1024xf32>
+  %n2b_1 = command.parameter %w, "layer.1.norm2.bias" : view<1024xf32>
+  %uw_1 = command.parameter %w, "layer.1.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_1 = command.parameter %w, "layer.1.mlp.up_proj.bias" : view<4096xf32>
+  %dw_1 = command.parameter %w, "layer.1.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_1 = command.parameter %w, "layer.1.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_1 = command.parameter %w, "layer.1.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_1, %n1b_1, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_1, %qb_1, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_1, %qb_1, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_1, %vb_1, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_1, %ob_1, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_1) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_1, %n2b_1, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_1, %ub_1, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_1, %db_1, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_1) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_2 = command.parameter %w, "layer.2.norm1.weight" : view<1024xf32>
+  %n1b_2 = command.parameter %w, "layer.2.norm1.bias" : view<1024xf32>
+  %qw_2 = command.parameter %w, "layer.2.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_2 = command.parameter %w, "layer.2.attention.q_proj.bias" : view<1024xf32>
+  %kw_2 = command.parameter %w, "layer.2.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_2 = command.parameter %w, "layer.2.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_2 = command.parameter %w, "layer.2.attention.v_proj.bias" : view<1024xf32>
+  %ow_2 = command.parameter %w, "layer.2.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_2 = command.parameter %w, "layer.2.attention.o_proj.bias" : view<1024xf32>
+  %ls1_2 = command.parameter %w, "layer.2.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_2 = command.parameter %w, "layer.2.norm2.weight" : view<1024xf32>
+  %n2b_2 = command.parameter %w, "layer.2.norm2.bias" : view<1024xf32>
+  %uw_2 = command.parameter %w, "layer.2.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_2 = command.parameter %w, "layer.2.mlp.up_proj.bias" : view<4096xf32>
+  %dw_2 = command.parameter %w, "layer.2.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_2 = command.parameter %w, "layer.2.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_2 = command.parameter %w, "layer.2.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_2, %n1b_2, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_2, %qb_2, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_2, %qb_2, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_2, %vb_2, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_2, %ob_2, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_2) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_2, %n2b_2, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_2, %ub_2, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_2, %db_2, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_2) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_3 = command.parameter %w, "layer.3.norm1.weight" : view<1024xf32>
+  %n1b_3 = command.parameter %w, "layer.3.norm1.bias" : view<1024xf32>
+  %qw_3 = command.parameter %w, "layer.3.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_3 = command.parameter %w, "layer.3.attention.q_proj.bias" : view<1024xf32>
+  %kw_3 = command.parameter %w, "layer.3.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_3 = command.parameter %w, "layer.3.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_3 = command.parameter %w, "layer.3.attention.v_proj.bias" : view<1024xf32>
+  %ow_3 = command.parameter %w, "layer.3.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_3 = command.parameter %w, "layer.3.attention.o_proj.bias" : view<1024xf32>
+  %ls1_3 = command.parameter %w, "layer.3.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_3 = command.parameter %w, "layer.3.norm2.weight" : view<1024xf32>
+  %n2b_3 = command.parameter %w, "layer.3.norm2.bias" : view<1024xf32>
+  %uw_3 = command.parameter %w, "layer.3.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_3 = command.parameter %w, "layer.3.mlp.up_proj.bias" : view<4096xf32>
+  %dw_3 = command.parameter %w, "layer.3.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_3 = command.parameter %w, "layer.3.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_3 = command.parameter %w, "layer.3.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_3, %n1b_3, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_3, %qb_3, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_3, %qb_3, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_3, %vb_3, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_3, %ob_3, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_3) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_3, %n2b_3, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_3, %ub_3, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_3, %db_3, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_3) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_4 = command.parameter %w, "layer.4.norm1.weight" : view<1024xf32>
+  %n1b_4 = command.parameter %w, "layer.4.norm1.bias" : view<1024xf32>
+  %qw_4 = command.parameter %w, "layer.4.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_4 = command.parameter %w, "layer.4.attention.q_proj.bias" : view<1024xf32>
+  %kw_4 = command.parameter %w, "layer.4.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_4 = command.parameter %w, "layer.4.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_4 = command.parameter %w, "layer.4.attention.v_proj.bias" : view<1024xf32>
+  %ow_4 = command.parameter %w, "layer.4.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_4 = command.parameter %w, "layer.4.attention.o_proj.bias" : view<1024xf32>
+  %ls1_4 = command.parameter %w, "layer.4.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_4 = command.parameter %w, "layer.4.norm2.weight" : view<1024xf32>
+  %n2b_4 = command.parameter %w, "layer.4.norm2.bias" : view<1024xf32>
+  %uw_4 = command.parameter %w, "layer.4.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_4 = command.parameter %w, "layer.4.mlp.up_proj.bias" : view<4096xf32>
+  %dw_4 = command.parameter %w, "layer.4.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_4 = command.parameter %w, "layer.4.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_4 = command.parameter %w, "layer.4.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_4, %n1b_4, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_4, %qb_4, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_4, %qb_4, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_4, %vb_4, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_4, %ob_4, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_4) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_4, %n2b_4, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_4, %ub_4, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_4, %db_4, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_4) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_5 = command.parameter %w, "layer.5.norm1.weight" : view<1024xf32>
+  %n1b_5 = command.parameter %w, "layer.5.norm1.bias" : view<1024xf32>
+  %qw_5 = command.parameter %w, "layer.5.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_5 = command.parameter %w, "layer.5.attention.q_proj.bias" : view<1024xf32>
+  %kw_5 = command.parameter %w, "layer.5.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_5 = command.parameter %w, "layer.5.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_5 = command.parameter %w, "layer.5.attention.v_proj.bias" : view<1024xf32>
+  %ow_5 = command.parameter %w, "layer.5.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_5 = command.parameter %w, "layer.5.attention.o_proj.bias" : view<1024xf32>
+  %ls1_5 = command.parameter %w, "layer.5.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_5 = command.parameter %w, "layer.5.norm2.weight" : view<1024xf32>
+  %n2b_5 = command.parameter %w, "layer.5.norm2.bias" : view<1024xf32>
+  %uw_5 = command.parameter %w, "layer.5.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_5 = command.parameter %w, "layer.5.mlp.up_proj.bias" : view<4096xf32>
+  %dw_5 = command.parameter %w, "layer.5.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_5 = command.parameter %w, "layer.5.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_5 = command.parameter %w, "layer.5.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_5, %n1b_5, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_5, %qb_5, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_5, %qb_5, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_5, %vb_5, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_5, %ob_5, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_5) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_5, %n2b_5, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_5, %ub_5, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_5, %db_5, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_5) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_6 = command.parameter %w, "layer.6.norm1.weight" : view<1024xf32>
+  %n1b_6 = command.parameter %w, "layer.6.norm1.bias" : view<1024xf32>
+  %qw_6 = command.parameter %w, "layer.6.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_6 = command.parameter %w, "layer.6.attention.q_proj.bias" : view<1024xf32>
+  %kw_6 = command.parameter %w, "layer.6.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_6 = command.parameter %w, "layer.6.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_6 = command.parameter %w, "layer.6.attention.v_proj.bias" : view<1024xf32>
+  %ow_6 = command.parameter %w, "layer.6.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_6 = command.parameter %w, "layer.6.attention.o_proj.bias" : view<1024xf32>
+  %ls1_6 = command.parameter %w, "layer.6.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_6 = command.parameter %w, "layer.6.norm2.weight" : view<1024xf32>
+  %n2b_6 = command.parameter %w, "layer.6.norm2.bias" : view<1024xf32>
+  %uw_6 = command.parameter %w, "layer.6.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_6 = command.parameter %w, "layer.6.mlp.up_proj.bias" : view<4096xf32>
+  %dw_6 = command.parameter %w, "layer.6.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_6 = command.parameter %w, "layer.6.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_6 = command.parameter %w, "layer.6.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_6, %n1b_6, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_6, %qb_6, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_6, %qb_6, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_6, %vb_6, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_6, %ob_6, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_6) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_6, %n2b_6, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_6, %ub_6, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_6, %db_6, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_6) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_7 = command.parameter %w, "layer.7.norm1.weight" : view<1024xf32>
+  %n1b_7 = command.parameter %w, "layer.7.norm1.bias" : view<1024xf32>
+  %qw_7 = command.parameter %w, "layer.7.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_7 = command.parameter %w, "layer.7.attention.q_proj.bias" : view<1024xf32>
+  %kw_7 = command.parameter %w, "layer.7.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_7 = command.parameter %w, "layer.7.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_7 = command.parameter %w, "layer.7.attention.v_proj.bias" : view<1024xf32>
+  %ow_7 = command.parameter %w, "layer.7.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_7 = command.parameter %w, "layer.7.attention.o_proj.bias" : view<1024xf32>
+  %ls1_7 = command.parameter %w, "layer.7.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_7 = command.parameter %w, "layer.7.norm2.weight" : view<1024xf32>
+  %n2b_7 = command.parameter %w, "layer.7.norm2.bias" : view<1024xf32>
+  %uw_7 = command.parameter %w, "layer.7.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_7 = command.parameter %w, "layer.7.mlp.up_proj.bias" : view<4096xf32>
+  %dw_7 = command.parameter %w, "layer.7.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_7 = command.parameter %w, "layer.7.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_7 = command.parameter %w, "layer.7.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_7, %n1b_7, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_7, %qb_7, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_7, %qb_7, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_7, %vb_7, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_7, %ob_7, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_7) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_7, %n2b_7, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_7, %ub_7, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_7, %db_7, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_7) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_8 = command.parameter %w, "layer.8.norm1.weight" : view<1024xf32>
+  %n1b_8 = command.parameter %w, "layer.8.norm1.bias" : view<1024xf32>
+  %qw_8 = command.parameter %w, "layer.8.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_8 = command.parameter %w, "layer.8.attention.q_proj.bias" : view<1024xf32>
+  %kw_8 = command.parameter %w, "layer.8.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_8 = command.parameter %w, "layer.8.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_8 = command.parameter %w, "layer.8.attention.v_proj.bias" : view<1024xf32>
+  %ow_8 = command.parameter %w, "layer.8.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_8 = command.parameter %w, "layer.8.attention.o_proj.bias" : view<1024xf32>
+  %ls1_8 = command.parameter %w, "layer.8.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_8 = command.parameter %w, "layer.8.norm2.weight" : view<1024xf32>
+  %n2b_8 = command.parameter %w, "layer.8.norm2.bias" : view<1024xf32>
+  %uw_8 = command.parameter %w, "layer.8.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_8 = command.parameter %w, "layer.8.mlp.up_proj.bias" : view<4096xf32>
+  %dw_8 = command.parameter %w, "layer.8.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_8 = command.parameter %w, "layer.8.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_8 = command.parameter %w, "layer.8.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_8, %n1b_8, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_8, %qb_8, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_8, %qb_8, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_8, %vb_8, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_8, %ob_8, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_8) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_8, %n2b_8, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_8, %ub_8, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_8, %db_8, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_8) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_9 = command.parameter %w, "layer.9.norm1.weight" : view<1024xf32>
+  %n1b_9 = command.parameter %w, "layer.9.norm1.bias" : view<1024xf32>
+  %qw_9 = command.parameter %w, "layer.9.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_9 = command.parameter %w, "layer.9.attention.q_proj.bias" : view<1024xf32>
+  %kw_9 = command.parameter %w, "layer.9.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_9 = command.parameter %w, "layer.9.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_9 = command.parameter %w, "layer.9.attention.v_proj.bias" : view<1024xf32>
+  %ow_9 = command.parameter %w, "layer.9.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_9 = command.parameter %w, "layer.9.attention.o_proj.bias" : view<1024xf32>
+  %ls1_9 = command.parameter %w, "layer.9.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_9 = command.parameter %w, "layer.9.norm2.weight" : view<1024xf32>
+  %n2b_9 = command.parameter %w, "layer.9.norm2.bias" : view<1024xf32>
+  %uw_9 = command.parameter %w, "layer.9.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_9 = command.parameter %w, "layer.9.mlp.up_proj.bias" : view<4096xf32>
+  %dw_9 = command.parameter %w, "layer.9.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_9 = command.parameter %w, "layer.9.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_9 = command.parameter %w, "layer.9.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_9, %n1b_9, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_9, %qb_9, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_9, %qb_9, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_9, %vb_9, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_9, %ob_9, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_9) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_9, %n2b_9, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_9, %ub_9, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_9, %db_9, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_9) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_10 = command.parameter %w, "layer.10.norm1.weight" : view<1024xf32>
+  %n1b_10 = command.parameter %w, "layer.10.norm1.bias" : view<1024xf32>
+  %qw_10 = command.parameter %w, "layer.10.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_10 = command.parameter %w, "layer.10.attention.q_proj.bias" : view<1024xf32>
+  %kw_10 = command.parameter %w, "layer.10.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_10 = command.parameter %w, "layer.10.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_10 = command.parameter %w, "layer.10.attention.v_proj.bias" : view<1024xf32>
+  %ow_10 = command.parameter %w, "layer.10.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_10 = command.parameter %w, "layer.10.attention.o_proj.bias" : view<1024xf32>
+  %ls1_10 = command.parameter %w, "layer.10.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_10 = command.parameter %w, "layer.10.norm2.weight" : view<1024xf32>
+  %n2b_10 = command.parameter %w, "layer.10.norm2.bias" : view<1024xf32>
+  %uw_10 = command.parameter %w, "layer.10.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_10 = command.parameter %w, "layer.10.mlp.up_proj.bias" : view<4096xf32>
+  %dw_10 = command.parameter %w, "layer.10.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_10 = command.parameter %w, "layer.10.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_10 = command.parameter %w, "layer.10.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_10, %n1b_10, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_10, %qb_10, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_10, %qb_10, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_10, %vb_10, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_10, %ob_10, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_10) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_10, %n2b_10, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_10, %ub_10, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_10, %db_10, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_10) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_11 = command.parameter %w, "layer.11.norm1.weight" : view<1024xf32>
+  %n1b_11 = command.parameter %w, "layer.11.norm1.bias" : view<1024xf32>
+  %qw_11 = command.parameter %w, "layer.11.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_11 = command.parameter %w, "layer.11.attention.q_proj.bias" : view<1024xf32>
+  %kw_11 = command.parameter %w, "layer.11.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_11 = command.parameter %w, "layer.11.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_11 = command.parameter %w, "layer.11.attention.v_proj.bias" : view<1024xf32>
+  %ow_11 = command.parameter %w, "layer.11.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_11 = command.parameter %w, "layer.11.attention.o_proj.bias" : view<1024xf32>
+  %ls1_11 = command.parameter %w, "layer.11.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_11 = command.parameter %w, "layer.11.norm2.weight" : view<1024xf32>
+  %n2b_11 = command.parameter %w, "layer.11.norm2.bias" : view<1024xf32>
+  %uw_11 = command.parameter %w, "layer.11.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_11 = command.parameter %w, "layer.11.mlp.up_proj.bias" : view<4096xf32>
+  %dw_11 = command.parameter %w, "layer.11.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_11 = command.parameter %w, "layer.11.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_11 = command.parameter %w, "layer.11.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_11, %n1b_11, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_11, %qb_11, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_11, %qb_11, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_11, %vb_11, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_11, %ob_11, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_11) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_11, %n2b_11, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_11, %ub_11, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_11, %db_11, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_11) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_12 = command.parameter %w, "layer.12.norm1.weight" : view<1024xf32>
+  %n1b_12 = command.parameter %w, "layer.12.norm1.bias" : view<1024xf32>
+  %qw_12 = command.parameter %w, "layer.12.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_12 = command.parameter %w, "layer.12.attention.q_proj.bias" : view<1024xf32>
+  %kw_12 = command.parameter %w, "layer.12.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_12 = command.parameter %w, "layer.12.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_12 = command.parameter %w, "layer.12.attention.v_proj.bias" : view<1024xf32>
+  %ow_12 = command.parameter %w, "layer.12.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_12 = command.parameter %w, "layer.12.attention.o_proj.bias" : view<1024xf32>
+  %ls1_12 = command.parameter %w, "layer.12.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_12 = command.parameter %w, "layer.12.norm2.weight" : view<1024xf32>
+  %n2b_12 = command.parameter %w, "layer.12.norm2.bias" : view<1024xf32>
+  %uw_12 = command.parameter %w, "layer.12.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_12 = command.parameter %w, "layer.12.mlp.up_proj.bias" : view<4096xf32>
+  %dw_12 = command.parameter %w, "layer.12.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_12 = command.parameter %w, "layer.12.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_12 = command.parameter %w, "layer.12.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_12, %n1b_12, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_12, %qb_12, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_12, %qb_12, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_12, %vb_12, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_12, %ob_12, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_12) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_12, %n2b_12, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_12, %ub_12, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_12, %db_12, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_12) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_13 = command.parameter %w, "layer.13.norm1.weight" : view<1024xf32>
+  %n1b_13 = command.parameter %w, "layer.13.norm1.bias" : view<1024xf32>
+  %qw_13 = command.parameter %w, "layer.13.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_13 = command.parameter %w, "layer.13.attention.q_proj.bias" : view<1024xf32>
+  %kw_13 = command.parameter %w, "layer.13.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_13 = command.parameter %w, "layer.13.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_13 = command.parameter %w, "layer.13.attention.v_proj.bias" : view<1024xf32>
+  %ow_13 = command.parameter %w, "layer.13.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_13 = command.parameter %w, "layer.13.attention.o_proj.bias" : view<1024xf32>
+  %ls1_13 = command.parameter %w, "layer.13.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_13 = command.parameter %w, "layer.13.norm2.weight" : view<1024xf32>
+  %n2b_13 = command.parameter %w, "layer.13.norm2.bias" : view<1024xf32>
+  %uw_13 = command.parameter %w, "layer.13.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_13 = command.parameter %w, "layer.13.mlp.up_proj.bias" : view<4096xf32>
+  %dw_13 = command.parameter %w, "layer.13.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_13 = command.parameter %w, "layer.13.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_13 = command.parameter %w, "layer.13.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_13, %n1b_13, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_13, %qb_13, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_13, %qb_13, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_13, %vb_13, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_13, %ob_13, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_13) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_13, %n2b_13, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_13, %ub_13, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_13, %db_13, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_13) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_14 = command.parameter %w, "layer.14.norm1.weight" : view<1024xf32>
+  %n1b_14 = command.parameter %w, "layer.14.norm1.bias" : view<1024xf32>
+  %qw_14 = command.parameter %w, "layer.14.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_14 = command.parameter %w, "layer.14.attention.q_proj.bias" : view<1024xf32>
+  %kw_14 = command.parameter %w, "layer.14.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_14 = command.parameter %w, "layer.14.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_14 = command.parameter %w, "layer.14.attention.v_proj.bias" : view<1024xf32>
+  %ow_14 = command.parameter %w, "layer.14.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_14 = command.parameter %w, "layer.14.attention.o_proj.bias" : view<1024xf32>
+  %ls1_14 = command.parameter %w, "layer.14.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_14 = command.parameter %w, "layer.14.norm2.weight" : view<1024xf32>
+  %n2b_14 = command.parameter %w, "layer.14.norm2.bias" : view<1024xf32>
+  %uw_14 = command.parameter %w, "layer.14.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_14 = command.parameter %w, "layer.14.mlp.up_proj.bias" : view<4096xf32>
+  %dw_14 = command.parameter %w, "layer.14.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_14 = command.parameter %w, "layer.14.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_14 = command.parameter %w, "layer.14.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_14, %n1b_14, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_14, %qb_14, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_14, %qb_14, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_14, %vb_14, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_14, %ob_14, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_14) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_14, %n2b_14, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_14, %ub_14, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_14, %db_14, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_14) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_15 = command.parameter %w, "layer.15.norm1.weight" : view<1024xf32>
+  %n1b_15 = command.parameter %w, "layer.15.norm1.bias" : view<1024xf32>
+  %qw_15 = command.parameter %w, "layer.15.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_15 = command.parameter %w, "layer.15.attention.q_proj.bias" : view<1024xf32>
+  %kw_15 = command.parameter %w, "layer.15.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_15 = command.parameter %w, "layer.15.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_15 = command.parameter %w, "layer.15.attention.v_proj.bias" : view<1024xf32>
+  %ow_15 = command.parameter %w, "layer.15.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_15 = command.parameter %w, "layer.15.attention.o_proj.bias" : view<1024xf32>
+  %ls1_15 = command.parameter %w, "layer.15.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_15 = command.parameter %w, "layer.15.norm2.weight" : view<1024xf32>
+  %n2b_15 = command.parameter %w, "layer.15.norm2.bias" : view<1024xf32>
+  %uw_15 = command.parameter %w, "layer.15.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_15 = command.parameter %w, "layer.15.mlp.up_proj.bias" : view<4096xf32>
+  %dw_15 = command.parameter %w, "layer.15.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_15 = command.parameter %w, "layer.15.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_15 = command.parameter %w, "layer.15.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_15, %n1b_15, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_15, %qb_15, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_15, %qb_15, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_15, %vb_15, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_15, %ob_15, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_15) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_15, %n2b_15, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_15, %ub_15, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_15, %db_15, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_15) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_16 = command.parameter %w, "layer.16.norm1.weight" : view<1024xf32>
+  %n1b_16 = command.parameter %w, "layer.16.norm1.bias" : view<1024xf32>
+  %qw_16 = command.parameter %w, "layer.16.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_16 = command.parameter %w, "layer.16.attention.q_proj.bias" : view<1024xf32>
+  %kw_16 = command.parameter %w, "layer.16.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_16 = command.parameter %w, "layer.16.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_16 = command.parameter %w, "layer.16.attention.v_proj.bias" : view<1024xf32>
+  %ow_16 = command.parameter %w, "layer.16.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_16 = command.parameter %w, "layer.16.attention.o_proj.bias" : view<1024xf32>
+  %ls1_16 = command.parameter %w, "layer.16.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_16 = command.parameter %w, "layer.16.norm2.weight" : view<1024xf32>
+  %n2b_16 = command.parameter %w, "layer.16.norm2.bias" : view<1024xf32>
+  %uw_16 = command.parameter %w, "layer.16.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_16 = command.parameter %w, "layer.16.mlp.up_proj.bias" : view<4096xf32>
+  %dw_16 = command.parameter %w, "layer.16.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_16 = command.parameter %w, "layer.16.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_16 = command.parameter %w, "layer.16.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_16, %n1b_16, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_16, %qb_16, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_16, %qb_16, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_16, %vb_16, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_16, %ob_16, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_16) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_16, %n2b_16, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_16, %ub_16, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_16, %db_16, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_16) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_17 = command.parameter %w, "layer.17.norm1.weight" : view<1024xf32>
+  %n1b_17 = command.parameter %w, "layer.17.norm1.bias" : view<1024xf32>
+  %qw_17 = command.parameter %w, "layer.17.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_17 = command.parameter %w, "layer.17.attention.q_proj.bias" : view<1024xf32>
+  %kw_17 = command.parameter %w, "layer.17.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_17 = command.parameter %w, "layer.17.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_17 = command.parameter %w, "layer.17.attention.v_proj.bias" : view<1024xf32>
+  %ow_17 = command.parameter %w, "layer.17.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_17 = command.parameter %w, "layer.17.attention.o_proj.bias" : view<1024xf32>
+  %ls1_17 = command.parameter %w, "layer.17.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_17 = command.parameter %w, "layer.17.norm2.weight" : view<1024xf32>
+  %n2b_17 = command.parameter %w, "layer.17.norm2.bias" : view<1024xf32>
+  %uw_17 = command.parameter %w, "layer.17.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_17 = command.parameter %w, "layer.17.mlp.up_proj.bias" : view<4096xf32>
+  %dw_17 = command.parameter %w, "layer.17.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_17 = command.parameter %w, "layer.17.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_17 = command.parameter %w, "layer.17.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_17, %n1b_17, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_17, %qb_17, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_17, %qb_17, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_17, %vb_17, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_17, %ob_17, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_17) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_17, %n2b_17, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_17, %ub_17, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_17, %db_17, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_17) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_18 = command.parameter %w, "layer.18.norm1.weight" : view<1024xf32>
+  %n1b_18 = command.parameter %w, "layer.18.norm1.bias" : view<1024xf32>
+  %qw_18 = command.parameter %w, "layer.18.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_18 = command.parameter %w, "layer.18.attention.q_proj.bias" : view<1024xf32>
+  %kw_18 = command.parameter %w, "layer.18.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_18 = command.parameter %w, "layer.18.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_18 = command.parameter %w, "layer.18.attention.v_proj.bias" : view<1024xf32>
+  %ow_18 = command.parameter %w, "layer.18.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_18 = command.parameter %w, "layer.18.attention.o_proj.bias" : view<1024xf32>
+  %ls1_18 = command.parameter %w, "layer.18.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_18 = command.parameter %w, "layer.18.norm2.weight" : view<1024xf32>
+  %n2b_18 = command.parameter %w, "layer.18.norm2.bias" : view<1024xf32>
+  %uw_18 = command.parameter %w, "layer.18.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_18 = command.parameter %w, "layer.18.mlp.up_proj.bias" : view<4096xf32>
+  %dw_18 = command.parameter %w, "layer.18.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_18 = command.parameter %w, "layer.18.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_18 = command.parameter %w, "layer.18.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_18, %n1b_18, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_18, %qb_18, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_18, %qb_18, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_18, %vb_18, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_18, %ob_18, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_18) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_18, %n2b_18, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_18, %ub_18, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_18, %db_18, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_18) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_19 = command.parameter %w, "layer.19.norm1.weight" : view<1024xf32>
+  %n1b_19 = command.parameter %w, "layer.19.norm1.bias" : view<1024xf32>
+  %qw_19 = command.parameter %w, "layer.19.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_19 = command.parameter %w, "layer.19.attention.q_proj.bias" : view<1024xf32>
+  %kw_19 = command.parameter %w, "layer.19.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_19 = command.parameter %w, "layer.19.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_19 = command.parameter %w, "layer.19.attention.v_proj.bias" : view<1024xf32>
+  %ow_19 = command.parameter %w, "layer.19.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_19 = command.parameter %w, "layer.19.attention.o_proj.bias" : view<1024xf32>
+  %ls1_19 = command.parameter %w, "layer.19.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_19 = command.parameter %w, "layer.19.norm2.weight" : view<1024xf32>
+  %n2b_19 = command.parameter %w, "layer.19.norm2.bias" : view<1024xf32>
+  %uw_19 = command.parameter %w, "layer.19.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_19 = command.parameter %w, "layer.19.mlp.up_proj.bias" : view<4096xf32>
+  %dw_19 = command.parameter %w, "layer.19.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_19 = command.parameter %w, "layer.19.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_19 = command.parameter %w, "layer.19.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_19, %n1b_19, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_19, %qb_19, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_19, %qb_19, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_19, %vb_19, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_19, %ob_19, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_19) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_19, %n2b_19, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_19, %ub_19, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_19, %db_19, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_19) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_20 = command.parameter %w, "layer.20.norm1.weight" : view<1024xf32>
+  %n1b_20 = command.parameter %w, "layer.20.norm1.bias" : view<1024xf32>
+  %qw_20 = command.parameter %w, "layer.20.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_20 = command.parameter %w, "layer.20.attention.q_proj.bias" : view<1024xf32>
+  %kw_20 = command.parameter %w, "layer.20.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_20 = command.parameter %w, "layer.20.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_20 = command.parameter %w, "layer.20.attention.v_proj.bias" : view<1024xf32>
+  %ow_20 = command.parameter %w, "layer.20.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_20 = command.parameter %w, "layer.20.attention.o_proj.bias" : view<1024xf32>
+  %ls1_20 = command.parameter %w, "layer.20.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_20 = command.parameter %w, "layer.20.norm2.weight" : view<1024xf32>
+  %n2b_20 = command.parameter %w, "layer.20.norm2.bias" : view<1024xf32>
+  %uw_20 = command.parameter %w, "layer.20.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_20 = command.parameter %w, "layer.20.mlp.up_proj.bias" : view<4096xf32>
+  %dw_20 = command.parameter %w, "layer.20.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_20 = command.parameter %w, "layer.20.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_20 = command.parameter %w, "layer.20.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_20, %n1b_20, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_20, %qb_20, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_20, %qb_20, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_20, %vb_20, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_20, %ob_20, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_20) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_20, %n2b_20, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_20, %ub_20, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_20, %db_20, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_20) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_21 = command.parameter %w, "layer.21.norm1.weight" : view<1024xf32>
+  %n1b_21 = command.parameter %w, "layer.21.norm1.bias" : view<1024xf32>
+  %qw_21 = command.parameter %w, "layer.21.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_21 = command.parameter %w, "layer.21.attention.q_proj.bias" : view<1024xf32>
+  %kw_21 = command.parameter %w, "layer.21.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_21 = command.parameter %w, "layer.21.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_21 = command.parameter %w, "layer.21.attention.v_proj.bias" : view<1024xf32>
+  %ow_21 = command.parameter %w, "layer.21.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_21 = command.parameter %w, "layer.21.attention.o_proj.bias" : view<1024xf32>
+  %ls1_21 = command.parameter %w, "layer.21.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_21 = command.parameter %w, "layer.21.norm2.weight" : view<1024xf32>
+  %n2b_21 = command.parameter %w, "layer.21.norm2.bias" : view<1024xf32>
+  %uw_21 = command.parameter %w, "layer.21.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_21 = command.parameter %w, "layer.21.mlp.up_proj.bias" : view<4096xf32>
+  %dw_21 = command.parameter %w, "layer.21.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_21 = command.parameter %w, "layer.21.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_21 = command.parameter %w, "layer.21.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_21, %n1b_21, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_21, %qb_21, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_21, %qb_21, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_21, %vb_21, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_21, %ob_21, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_21) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_21, %n2b_21, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_21, %ub_21, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_21, %db_21, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_21) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_22 = command.parameter %w, "layer.22.norm1.weight" : view<1024xf32>
+  %n1b_22 = command.parameter %w, "layer.22.norm1.bias" : view<1024xf32>
+  %qw_22 = command.parameter %w, "layer.22.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_22 = command.parameter %w, "layer.22.attention.q_proj.bias" : view<1024xf32>
+  %kw_22 = command.parameter %w, "layer.22.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_22 = command.parameter %w, "layer.22.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_22 = command.parameter %w, "layer.22.attention.v_proj.bias" : view<1024xf32>
+  %ow_22 = command.parameter %w, "layer.22.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_22 = command.parameter %w, "layer.22.attention.o_proj.bias" : view<1024xf32>
+  %ls1_22 = command.parameter %w, "layer.22.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_22 = command.parameter %w, "layer.22.norm2.weight" : view<1024xf32>
+  %n2b_22 = command.parameter %w, "layer.22.norm2.bias" : view<1024xf32>
+  %uw_22 = command.parameter %w, "layer.22.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_22 = command.parameter %w, "layer.22.mlp.up_proj.bias" : view<4096xf32>
+  %dw_22 = command.parameter %w, "layer.22.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_22 = command.parameter %w, "layer.22.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_22 = command.parameter %w, "layer.22.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_22, %n1b_22, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_22, %qb_22, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_22, %qb_22, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_22, %vb_22, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_22, %ob_22, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_22) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_22, %n2b_22, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_22, %ub_22, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_22, %db_22, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_22) : [index](index, buffer, buffer, view<1024xf32>)
+  %n1w_23 = command.parameter %w, "layer.23.norm1.weight" : view<1024xf32>
+  %n1b_23 = command.parameter %w, "layer.23.norm1.bias" : view<1024xf32>
+  %qw_23 = command.parameter %w, "layer.23.attention.q_proj.weight" : view<1024x1024xf32>
+  %qb_23 = command.parameter %w, "layer.23.attention.q_proj.bias" : view<1024xf32>
+  %kw_23 = command.parameter %w, "layer.23.attention.k_proj.weight" : view<1024x1024xf32>
+  %vw_23 = command.parameter %w, "layer.23.attention.v_proj.weight" : view<1024x1024xf32>
+  %vb_23 = command.parameter %w, "layer.23.attention.v_proj.bias" : view<1024xf32>
+  %ow_23 = command.parameter %w, "layer.23.attention.o_proj.weight" : view<1024x1024xf32>
+  %ob_23 = command.parameter %w, "layer.23.attention.o_proj.bias" : view<1024xf32>
+  %ls1_23 = command.parameter %w, "layer.23.layer_scale1.lambda1" : view<1024xf32>
+  %n2w_23 = command.parameter %w, "layer.23.norm2.weight" : view<1024xf32>
+  %n2b_23 = command.parameter %w, "layer.23.norm2.bias" : view<1024xf32>
+  %uw_23 = command.parameter %w, "layer.23.mlp.up_proj.weight" : view<4096x1024xf32>
+  %ub_23 = command.parameter %w, "layer.23.mlp.up_proj.bias" : view<4096xf32>
+  %dw_23 = command.parameter %w, "layer.23.mlp.down_proj.weight" : view<1024x4096xf32>
+  %db_23 = command.parameter %w, "layer.23.mlp.down_proj.bias" : view<1024xf32>
+  %ls2_23 = command.parameter %w, "layer.23.layer_scale2.lambda1" : view<1024xf32>
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n1w_23, %n1b_23, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %qw_23, %qb_23, %q) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %no, %h, %kw_23, %qb_23, %k) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %h, %vw_23, %vb_23, %v) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_rope_2d[%c_np](%c_hp, %c_nt, %q, %k) : [index](index, index, buffer, buffer)
+  kernel.launch @t3d_flash_attn_d64_f32[%c_qw, %c_h16](%c_nt, %c_h16, %q, %k, %v, %a) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_1024, %c_1024, %yes, %a, %ow_23, %ob_23, %h) : [index, index](index, index, index, i1, buffer, view<1024x1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls1_23) : [index](index, buffer, buffer, view<1024xf32>)
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %yes, %x, %n2w_23, %n2b_23, %h) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_64](%c_nt, %c_1024, %c_4096, %yes, %h, %uw_23, %ub_23, %mlp) : [index, index](index, index, index, i1, buffer, view<4096x1024xf32>, view<4096xf32>, buffer)
+  kernel.launch @dinov3_gelu_4096[%c_nt](%c_nt, %mlp) : [index](index, buffer)
+  kernel.launch @t3d_linear_64x64_f32[%c_pt, %c_16](%c_nt, %c_4096, %c_1024, %yes, %mlp, %dw_23, %db_23, %h) : [index, index](index, index, index, i1, buffer, view<1024x4096xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_ls_res[%c_nt](%c_nt, %x, %h, %ls2_23) : [index](index, buffer, buffer, view<1024xf32>)
+  // Final non-affine LayerNorm(1024, eps=1e-5) matching DinoV3FeatureExtractor
+  kernel.launch @dinov3_ln_1024[%c_nt](%c_nt, %no, %x, %pe_b, %pe_b, %out_f32) : [index](index, i1, buffer, view<1024xf32>, view<1024xf32>, buffer)
+  kernel.launch @dinov3_f32_to_bf16[%c_ntp](%c_nt, %c_ntp, %out_f32, %out_bf16) : [index](index, index, buffer, buffer)
+  command.return
+}

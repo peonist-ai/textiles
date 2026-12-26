@@ -1,0 +1,107 @@
+// TRELLIS.2-4B cold preparation for mesh ABI v1.
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+func.decl import("prepare") @source_scope(%scope: buffer) -> (i32)
+func.decl import("prepare") @parameter(%stage: i32, %binding: i32, %input: i32, %source: i32, %policy: buffer)
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+func.decl import("prepare") @workspace_limit(%stage: i32, %byte_length: i64)
+
+func.def public @prepare_mesh(%resolution: i64, %steps: i64, %directory: buffer, %options: buffer) -> (i64, i64, buffer, buffer) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c4 = scalar.constant 4 : i32
+  %c5 = scalar.constant 5 : i32
+  %c6 = scalar.constant 6 : i32
+  %c7 = scalar.constant 7 : i32
+  %c8 = scalar.constant 8 : i32
+  %c9 = scalar.constant 9 : i32
+  %c10 = scalar.constant 10 : i32
+
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %c512 = scalar.constant 512 : i64
+  %c1024 = scalar.constant 1024 : i64
+  %max_steps = scalar.constant 50 : i64
+
+  %is_512 = scalar.cmpi eq, %resolution, %c512 : i64
+  %is_1024 = scalar.cmpi eq, %resolution, %c1024 : i64
+  %res_ok = scalar.ori %is_512, %is_1024 : i1
+  %s_ge = scalar.cmpi sge, %steps, %one64 : i64
+  %s_le = scalar.cmpi sle, %steps, %max_steps : i64
+  %s_ok = scalar.andi %s_ge, %s_le : i1
+  %valid = scalar.andi %res_ok, %s_ok : i1
+  %valid32 = scalar.extui %valid : i1 to i32
+  %err = buffer.constant utf8("wenis/trellis2-4b requires resolution in {512, 1024} and steps in 1..50") : buffer
+  func.call @require(%valid32, %err) : (i32, buffer)
+
+  %res_mode = scf.select %is_1024, %one64, %zero64 : i64
+
+  %n0 = buffer.constant utf8("birefnet") : buffer
+  %n1 = buffer.constant utf8("dinov3") : buffer
+  %n2 = buffer.constant utf8("ss_flow") : buffer
+  %n3 = buffer.constant utf8("ss_dec") : buffer
+  %n4 = buffer.constant utf8("shape_flow_512") : buffer
+  %n5 = buffer.constant utf8("shape_flow_1024") : buffer
+  %n6 = buffer.constant utf8("shape_dec") : buffer
+  %n7 = buffer.constant utf8("tex_flow_512") : buffer
+  %n8 = buffer.constant utf8("tex_flow_1024") : buffer
+  %n9 = buffer.constant utf8("tex_dec") : buffer
+  %n10 = buffer.constant utf8("t3d_meta") : buffer
+  %s0 = func.call @source_scope(%n0) : (buffer) -> (i32)
+  %s1 = func.call @source_scope(%n1) : (buffer) -> (i32)
+  %s2 = func.call @source_scope(%n2) : (buffer) -> (i32)
+  %s3 = func.call @source_scope(%n3) : (buffer) -> (i32)
+  %s4 = func.call @source_scope(%n4) : (buffer) -> (i32)
+  %s5 = func.call @source_scope(%n5) : (buffer) -> (i32)
+  %s6 = func.call @source_scope(%n6) : (buffer) -> (i32)
+  %s7 = func.call @source_scope(%n7) : (buffer) -> (i32)
+  %s8 = func.call @source_scope(%n8) : (buffer) -> (i32)
+  %s9 = func.call @source_scope(%n9) : (buffer) -> (i32)
+  %s10 = func.call @source_scope(%n10) : (buffer) -> (i32)
+  %policy = buffer.constant utf8("program/weights.loom") : buffer
+
+  %root = buffer.constant utf8("generate_trellis2_mesh") : buffer
+  %stage0 = func.call @stage(%root, %zero64) : (buffer, i64) -> (i32)
+  %ws_limit = scalar.constant 30064771072 : i64
+  func.call @workspace_limit(%stage0, %ws_limit) : (i32, i64)
+  %k_rm = buffer.constant utf8("t3d.res_mode") : buffer
+  %k_st = buffer.constant utf8("t3d.steps") : buffer
+  %k_ih = buffer.constant utf8("t3d.in_height") : buffer
+  %k_iw = buffer.constant utf8("t3d.in_width") : buffer
+  %k_sb = buffer.constant utf8("t3d.skip_birefnet") : buffer
+  %k_fv = buffer.constant utf8("t3d.fov_mdeg") : buffer
+  func.call @config_i64(%stage0, %k_rm, %res_mode) : (i32, buffer, i64)
+  func.call @config_i64(%stage0, %k_st, %steps) : (i32, buffer, i64)
+  func.call @config_i64(%stage0, %k_ih, %c1024) : (i32, buffer, i64)
+  func.call @config_i64(%stage0, %k_iw, %c1024) : (i32, buffer, i64)
+  func.call @config_i64(%stage0, %k_sb, %zero64) : (i32, buffer, i64)
+  func.call @config_i64(%stage0, %k_fv, %zero64) : (i32, buffer, i64)
+
+  func.call @parameter(%stage0, %c0, %c0, %s0, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c1, %c0, %s1, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c2, %c0, %s2, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c3, %c0, %s3, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c4, %c0, %s4, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c5, %c0, %s5, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c6, %c0, %s6, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c7, %c0, %s7, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c8, %c0, %s8, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c9, %c0, %s9, %policy) : (i32, i32, i32, i32, buffer)
+  func.call @parameter(%stage0, %c10, %c0, %s10, %policy) : (i32, i32, i32, i32, buffer)
+
+  %origin = index.constant 0 : offset
+  %st_len = index.constant 32 : offset
+  %state = buffer.alloca<private> align(8) %st_len : buffer
+  %sv = buffer.view %state[%origin] : buffer -> view<4xi64>
+  view.store %res_mode, %sv[0] : i64, view<4xi64>
+  view.store %steps, %sv[1] : i64, view<4xi64>
+  view.store %c1024, %sv[2] : i64, view<4xi64>
+  view.store %c1024, %sv[3] : i64, view<4xi64>
+
+  %batch_units = scalar.constant 1 : i64
+  %req_cap = scalar.constant 1024 : i64
+  %name = buffer.constant utf8("wenis/trellis2-4b") : buffer
+  func.return %batch_units, %req_cap, %name, %state : i64, i64, buffer, buffer
+}
