@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "model": {
+    "id": "Quat3rnion/deepseek-v41-flash",
+    "name": "DeepSeek-V4.1-Flash-1214 (VQ13-INT8 + VQ12 + DSpark)"
+  },
+  "origins": {
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    },
+    "prepared": {
+      "kind": "hf",
+      "repository": "Quat3rnion/DeepSeek-V4.1-Flash-1214-VQ13-VQ12-Halogen-Loom",
+      "revision": "097d2b452de0ffdaf431de56e8b259b93042f43a"
+    }
+  },
+  "services": {
+    "chat": {
+      "kind": "text",
+      "version": 1
+    }
+  },
+  "programs": {
+    "source": {
+      "inputs": [
+        {
+          "path": "program/prepare.loom",
+          "data": [
+            "weights.loom",
+            "llm_config.json"
+          ]
+        },
+        "program/control.loom",
+        "program/storage.loom",
+        "program/service.loom"
+      ],
+      "libraries": [
+        "program/llm.loom",
+        "program/engram.loom"
+      ]
+    }
+  },
+  "variants": {
+    "native": {
+      "services": {
+        "chat": {
+          "programs": [
+            "source"
+          ],
+          "config": {
+            "llm.card": true
+          },
+          "parameters": {
+            "model": {
+              "origin": "@prepared/",
+              "files": [
+                {
+                  "path": "parameter/io.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/dense.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_1mad13_00_06.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_1mad13_07_13.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_vq12_14_26.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_vq12_27_39.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/mtp.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/engram_1.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/engram_14.safetensors",
+                  "format": "safetensors"
+                }
+              ]
+            }
+          },
+          "tokenizers": {
+            "text": "tokenizer.json"
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "chat": {
+      "service": "chat",
+      "variant": "native",
+      "programs": "source",
+      "execution": {
+        "rows": 4,
+        "max_sessions": 4,
+        "context_capacity": 65536,
+        "prefill_capacity": 2048,
+        "max_tokens": 8192,
+        "prefix_cache_capacity": 2,
+        "session_cache_capacity": 0,
+        "draft_depth": 3
+      }
+    }
+  }
+}

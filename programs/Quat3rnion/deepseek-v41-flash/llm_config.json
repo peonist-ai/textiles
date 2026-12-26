@@ -1,0 +1,31 @@
+{
+  "eos_id": 1,
+  "extra_eos_ids": [],
+  "vocab": 129280,
+  "chat": {
+    "call_format": "deepseek_v41_dsml",
+    "terminal": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+    "bos": "<\uff5cbegin\u2581of\u2581sentence\uff5c>",
+    "thinking": "toggle",
+    "think_open": "<think>",
+    "think_close": "</think>",
+    "think_end": "</think>",
+    "reasoning_efforts": [
+      "low",
+      "high",
+      "max"
+    ],
+    "reasoning_default": "high"
+  },
+  "draft": {
+    "kind": "dspark",
+    "depth": 5,
+    "noise_token_id": 128799,
+    "target_layers": [
+      37,
+      38,
+      39
+    ],
+    "markov_rank": 256
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "program": "Quat3rnion/deepseek-v41-flash",
+  "authors": [
+    {
+      "github": "Quat3rnion"
+    }
+  ],
+  "license": "Apache-2.0",
+  "derived_from": [
+    {
+      "source": "https://github.com/kyuz0/ds4",
+      "revision": "0aaea5a238fb41a35106a551e73c8409dfb751ac",
+      "license": "MIT",
+      "changes": "Upstream MIT C/ROCm foundation behind the author's private halo-infer fork; DeepSeek-V4.1-Flash-1214 math (HC4 20-iter Sinkhorn, C2/C1 compressed MLA + DSA top-512 indexer + layer-20 candidate blocks, VQ13-INT8 + VQ12 routed MoE, Q4_K / FP8_32X32 dense, file-backed Engram n-gram hashing/gating, DSpark 3-tower 5-token drafter, Bounded Decoder Replay) was ported to Loom 0.3.0 IR for gfx1151."
+    },
+    {
+      "source": "https://github.com/loom-fun/loom-skills",
+      "revision": "7742274043128fb58b4665585c9c1892905193a4",
+      "license": "MIT",
+      "changes": "Text service v1 package structure (prepare, storage, control, service, weights)."
+    },
+    {
+      "source": "https://github.com/ROCm/hrx-loom-library",
+      "revision": "via loom-skills 7742274043128fb58b4665585c9c1892905193a4 (THIRD_PARTY_NOTICES.md)",
+      "license": "MIT"
+    }
+  ],
+  "weights": [
+    {
+      "repository": "Quat3rnion/DeepSeek-V4.1-Flash-1214-VQ13-VQ12-Halogen-Loom",
+      "revision": "097d2b452de0ffdaf431de56e8b259b93042f43a",
+      "license": "MIT"
+    },
+    {
+      "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+      "license": "MIT"
+    },
+    {
+      "repository": "Baekpica/DeepSeek-V4.1-Flash-1214-VQ-GGUF",
+      "revision": "bf762e520282a34c64be67432441b00fc9a6ed16",
+      "license": "MIT"
+    }
+  ],
+  "third_party_files": [
+    {
+      "path": "tokenizer.json",
+      "source": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json",
+      "license": "MIT"
+    },
+    {
+      "path": "LOOM-KIT-LICENSE",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/LICENSE",
+      "license": "MIT"
+    },
+    {
+      "path": "ROCM-LOOM-LICENSE",
+      "source": "https://github.com/ROCm/hrx-loom-library/blob/8966651c36f2895cd53ac904e32954f9213a4c55/LICENSE",
+      "license": "MIT"
+    },
+    {
+      "path": "DS4-LICENSE",
+      "source": "https://github.com/kyuz0/ds4/blob/0aaea5a238fb41a35106a551e73c8409dfb751ac/LICENSE",
+      "license": "MIT"
+    },
+    {
+      "path": "weights.loom",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/skills/loom-port-llm/starter/templates/weights.loom",
+      "license": "MIT"
+    },
+    {
+      "path": "program/service.loom",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/skills/loom-port-llm/starter/templates/service.loom",
+      "license": "MIT",
+      "changes": "Adapted text service v1 exports for DeepSeek-V4.1-Flash."
+    },
+    {
+      "path": "program/prepare.loom",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/skills/loom-port-llm/starter/templates/prepare.loom",
+      "license": "MIT",
+      "changes": "Adapted stage preparation and 2-way file-indirect Engram request buffers for DeepSeek-V4.1-Flash."
+    },
+    {
+      "path": "program/storage.loom",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/skills/loom-port-llm/starter/templates/storage.loom",
+      "license": "MIT",
+      "changes": "Adapted paged C2/C1 compressed MLA + DSA + sliding-window recurrent + DSpark carry geometry for DeepSeek-V4.1-Flash."
+    },
+    {
+      "path": "program/control.loom",
+      "source": "https://github.com/loom-fun/loom-skills/blob/7742274043128fb58b4665585c9c1892905193a4/skills/loom-port-llm/starter/templates/control.loom",
+      "license": "MIT",
+      "changes": "Implemented official DeepSeek-V4.1-Flash chat template, Reasoning Effort toggle, streaming <think> splitter, DSML tool rendering/parsing, Bounded Decoder Replay, 2-way file-backed Engram staging, and DSpark publish_epoch_pc."
+    }
+  ],
+  "loom_version": "0.3.0",
+  "tested_with": "stock halogen-flash-server 0.24.2 on AMD Strix Halo (gfx1151, 128 GiB, default 110 GB --memory_bytes with NO wrapper: 105.44 GB resident VQ13-INT8+VQ12+DSpark weights + 7.644 GB streamed L37-39 VQ12 MoE indices via 3-way read_indirect + 2x94.4 GiB disk-backed Engram): package-native startup in 4.1s (rows=4, max_sessions=4, ctx=65536, prefill_capacity=2048, prefix_cache_capacity=2, draft_depth=3) and HALOGEN_KV_SLOTS=2 smoke PASS; paired indexer bounds (short 237 tok + long 1813 tok concurrently in both orders, exact SHA-256 parity); multi-row pending replay (2x 2134-tok prompts sharing batch, exact SHA-256 parity); RAM prefix hit (4209/4211, 0.74s), RAM fork from dirty 4096-tok checkpoint with 117-tok suffix (4096/4213, 1.29s, exact SHA-256 parity vs cold), and full container restart disk restore (HALOGEN_CACHE_DIR=/cache: 4211/4213 in 5.2 ms, disk.hits=1, restore_failed=0, exact SHA-256 parity); OpenAI sampling (temperature, top_p, top_k=1==greedy, seed repeatability, 4-lane concurrent distinct seeds) PASS on both d=3 and d=0; thinking split (<think>...</think>), DSML tool call + multi-turn round-trip; stock-110G decode d=3 23.26-36.12 tok/s (avg 30.36 tok/s), d=0 22.48-22.56 tok/s (avg 22.52 tok/s), 12.8K prefill 1117.8 tok/s (NIAH PASS); Tool Eval 100/100 (69/69, 0 err), Hard Mode 67/100 (28/28, 0 err), HumanEval+ 92.68/100 (164/164, 0 err)."
+}

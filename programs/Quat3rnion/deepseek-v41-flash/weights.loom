@@ -1,0 +1,8 @@
+// Zero-staging pass-through weight policy for repacked DeepSeek V4.1 Flash safetensors.
+// All 1MAD13 streams/maps/inv-scales, VQ12 F16 codebooks/gains/indices, Q4_K blocks,
+// and FP8_32X32 code/scale planes are stored directly in GPU-ready layout by packing/pack_v41.py.
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %zero = scalar.constant 0 : i64
+  func.return %zero : i64
+}
