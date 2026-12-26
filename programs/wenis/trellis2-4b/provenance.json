@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "program": "wenis/trellis2-4b",
+  "authors": [
+    {
+      "github": "wenis"
+    }
+  ],
+  "license": "Apache-2.0",
+  "derived_from": [
+    {
+      "source": "https://github.com/microsoft/TRELLIS.2",
+      "revision": "75fbf0183001ed9876c8dbb35de6b68552ee08bd",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of the 4-stage TRELLIS.2-4B Image-to-3D pipeline (DINOv3-ViT-L/16, Sparse Structure 30-block Flow DiT + 3D Conv decoder, Shape/Texture SLAT Flow DiTs, 4-stage Sparse ConvNeXt SC-VAE decoders, and packed O-Voxel dual-grid output)."
+    },
+    {
+      "source": "https://github.com/ZhengPeng7/BiRefNet",
+      "revision": "f795b9a2a2a864aee77c33c8fe4d51348f720fbf",
+      "license": "MIT",
+      "changes": "Clean-room Loom IR implementation of BiRefNet Swin-L foreground matting replacing non-commercial briaai/RMBG-2.0, with 1-pass register FlashAttention and 4-wave vectorized convolutions for gfx1151."
+    },
+    {
+      "source": "https://github.com/pwilkin/trellis.cpp",
+      "revision": "6b9d57fb556641497e5b1e09a4b6b021e9c551c5",
+      "license": "MIT",
+      "changes": "Structural reference for TRELLIS.2 dual-grid edge table conventions and C++ O-Voxel extraction; reimplemented cleanly in Loom IR and C++."
+    },
+    {
+      "source": "https://github.com/ROCm/hrx-loom-library",
+      "revision": "8966651c36f2895cd53ac904e32954f9213a4c55",
+      "license": "MIT",
+      "changes": "Unmodified motif/random.loom Philox4x32-10 RNG and Box-Muller templates; gfx1151 BF16/F16 WMMA GEMM and FlashAttention kernels adapted in program/gemm_kernels.loom."
+    }
+  ],
+  "weights": [
+    {
+      "repository": "microsoft/TRELLIS.2-4B",
+      "revision": "af44b45f2e35a493886929c6d786e563ec68364d",
+      "license": "MIT"
+    },
+    {
+      "repository": "microsoft/TRELLIS-image-large",
+      "revision": "25e0d31ffbebe4b5a97464dd851910efc3002d96",
+      "license": "MIT"
+    },
+    {
+      "repository": "ZhengPeng7/BiRefNet",
+      "revision": "ee8863f3d5a45cee9a24359528309b5b8b8ced06",
+      "license": "MIT"
+    },
+    {
+      "repository": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+      "revision": "ea8dc2863c51be0a264bab82070e3e8836b02d51",
+      "license": "Meta DINOv3 License"
+    }
+  ],
+  "third_party_files": [
+    {
+      "path": "ROCM-LOOM-LICENSE",
+      "source": "https://github.com/ROCm/hrx-loom-library/blob/8966651c36f2895cd53ac904e32954f9213a4c55/LICENSE",
+      "license": "MIT"
+    },
+    {
+      "path": "motif/random.loom",
+      "source": "https://github.com/ROCm/hrx-loom-library/blob/8966651c36f2895cd53ac904e32954f9213a4c55/motif/random.loom",
+      "license": "MIT"
+    }
+  ],
+  "loom_version": "0.3.0 + mesh v1 (hrx-system 992df8f503)",
+  "tested_with": "halogen-flash-server main (e13802b59e, mesh v1, 512 and 1024 watertight PBR GLB + raw escape hatch, gfx1151)"
+}

@@ -1,0 +1,30 @@
+// TRELLIS.2-4B mesh ABI v1 service entrypoints.
+type.decl import("hal", "buffer") @HalBuffer
+
+func.decl @prepare_mesh(%resolution: i64, %steps: i64, %directory: buffer, %options: buffer) -> (i64, i64, buffer, buffer)
+
+func.def public @mesh_prepare_v1(%resolution: i64, %steps: i64, %directory: buffer, %options: buffer) -> (i64, i64, buffer, buffer) {
+  %r0, %r1, %r2, %r3 = func.call @prepare_mesh(%resolution, %steps, %directory, %options) : (i64, i64, buffer, buffer) -> (i64, i64, buffer, buffer)
+  func.return %r0, %r1, %r2, %r3 : i64, i64, buffer, buffer
+}
+
+func.decl @prepare_request_mesh(%state: buffer, %resolution: i64, %steps: i64, %seed: i64, %fov_deg_bits: i64, %flags: i64, %img_w: i64, %img_h: i64) -> (buffer, i64, i64)
+
+func.def public @mesh_prepare_request_v1(%state: buffer, %resolution: i64, %steps: i64, %seed: i64, %fov_deg_bits: i64, %flags: i64, %img_w: i64, %img_h: i64) -> (buffer, i64, i64) {
+  %r0, %r1, %r2 = func.call @prepare_request_mesh(%state, %resolution, %steps, %seed, %fov_deg_bits, %flags, %img_w, %img_h) : (buffer, i64, i64, i64, i64, i64, i64, i64) -> (buffer, i64, i64)
+  func.return %r0, %r1, %r2 : buffer, i64, i64
+}
+
+func.decl @prepare_batch_mesh(%state: buffer, %tags: buffer, %ranges: buffer, %payload: buffer) -> (i32, buffer)
+
+func.def public @mesh_prepare_batch_v1(%state: buffer, %tags: buffer, %ranges: buffer, %payload: buffer) -> (i32, buffer) {
+  %r0, %r1 = func.call @prepare_batch_mesh(%state, %tags, %ranges, %payload) : (buffer, buffer, buffer, buffer) -> (i32, buffer)
+  func.return %r0, %r1 : i32, buffer
+}
+
+func.decl @generate_mesh(%first_part: i32, %part_count: i32, %cursor: i32, %output_bytes: i64, %request: ptr<@HalBuffer>, %input_rgba: ptr<@HalBuffer>, %output_ovoxel: ptr<@HalBuffer>, %workspace: ptr<@HalBuffer>) -> (i32)
+
+func.def public @mesh_generate_v1(%first_part: i32, %part_count: i32, %cursor: i32, %output_bytes: i64, %request: ptr<@HalBuffer>, %input_rgba: ptr<@HalBuffer>, %output_ovoxel: ptr<@HalBuffer>, %workspace: ptr<@HalBuffer>) -> (i32) {
+  %r0 = func.call @generate_mesh(%first_part, %part_count, %cursor, %output_bytes, %request, %input_rgba, %output_ovoxel, %workspace) : (i32, i32, i32, i64, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i32)
+  func.return %r0 : i32
+}
