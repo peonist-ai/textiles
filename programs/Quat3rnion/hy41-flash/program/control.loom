@@ -1,0 +1,1556 @@
+// Hy4.1-Flash text service v1 control program.
+// Chat template, thinking toggle, XML tool-call parsing, sampling, and 4-way file-backed Engram I/O.
+type.decl import("hal", "buffer") @HalBuffer
+type.decl import("hal", "file") @HalFile
+type.decl import("hal", "fence") @HalFence
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+func.decl import("input") @encode(%text: buffer, %flags: i32, %capacity: i64) -> (buffer, i64)
+func.decl import("json") @members(%json: buffer) -> (buffer, i32, i64)
+func.decl import("json") @members_range(%json: buffer, %offset: i64, %length: i64) -> (buffer, i32, i64)
+func.decl import("json") @compact(%text: buffer) -> (buffer)
+func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
+func.decl import("json") @parse_i64(%source: buffer, %offset: i64, %length: i64) -> (i64)
+func.decl import("json") @parse_f64(%source: buffer, %offset: i64, %length: i64) -> (f64)
+func.decl import("tools") @parse_xml(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer)
+func.decl import("runner") @fence(%work: i64) -> (ref<@HalFence>)
+func.decl import("runner", "join") @join_reads(%ready: ptr<@HalFence>)
+func.decl import("storage", "buffer") @request_buffer(%ordinal: i32) -> (ref<@HalBuffer>)
+func.decl import("parameters", "file") @table_file(%source: i32, %key: buffer) -> (ref<@HalFile>, i64, i64)
+func.decl import("experimental.hal.file", "read_indirect") @read_rows(%files: view<1xptr<@HalFile>> {access = read}, %source_windows: view<2xi64> {access = read}, %buffers: view<1xptr<@HalBuffer>> {access = read}, %target_windows: view<2xi64> {access = read}, %wait: ptr<@HalFence>, %records: ptr<@HalBuffer>, %start: i64, %length: i64, %count: ptr<@HalBuffer>, %count_at: i64) -> (ref<@HalFence>)
+func.decl import("runner") @execute_4(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @execute_5(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @execute_6(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @execute_7(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offset: i64, %length: i64) -> (i64)
+
+global.rodata.def @name = bytes("687934312d666c617368")
+global.rodata.def @empty = bytes("")
+global.rodata.def @empty_arr = bytes("5b5d")
+global.rodata.def @user_role = bytes("75736572")
+global.rodata.def @asst_role = bytes("617373697374616e74")
+global.rodata.def @sys_role = bytes("73797374656d")
+global.rodata.def @tool_role = bytes("746f6f6c")
+global.rodata.def @role_key = bytes("726f6c65")
+global.rodata.def @content_key = bytes("636f6e74656e74")
+global.rodata.def @messages_key = bytes("6d65737361676573")
+global.rodata.def @effort_key = bytes("726561736f6e696e675f6566666f7274")
+global.rodata.def @kwargs_key = bytes("636861745f74656d706c6174655f6b7761726773")
+global.rodata.def @enable_thinking_key = bytes("656e61626c655f7468696e6b696e67")
+global.rodata.def @sampling_key = bytes("73616d706c696e67")
+global.rodata.def @temperature_key = bytes("74656d7065726174757265")
+global.rodata.def @top_p_key = bytes("746f705f70")
+global.rodata.def @top_k_key = bytes("746f705f6b")
+global.rodata.def @seed_key = bytes("73656564")
+global.rodata.def @none_str = bytes("6e6f6e65")
+global.rodata.def @no_think_str = bytes("6e6f5f7468696e6b")
+global.rodata.def @false_str = bytes("66616c7365")
+global.rodata.def @too_long = bytes("70726f6d7074206578636565647320636f6e74657874206361706163697479")
+global.rodata.def @invalid_msg = bytes("756e737570706f72746564206d65737361676520726f6c65")
+global.rodata.def @unsupported_step = bytes("687934312d666c61736820726571756972657320706f6f6c65642065706f636873")
+global.rodata.def @hy_start = bytes("3cefbd9c68795f73746172743a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_mid = bytes("3cefbd9c68795f6d6964646c653a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_end = bytes("3cefbd9c68795f656e643a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_sys_open = bytes("3cefbd9c68795f73746172743a6f70656e736f75726365efbd9c3e73797374656d3cefbd9c68795f6d6964646c653a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_usr_open = bytes("3cefbd9c68795f73746172743a6f70656e736f75726365efbd9c3e757365723cefbd9c68795f6d6964646c653a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_asst_open = bytes("3cefbd9c68795f73746172743a6f70656e736f75726365efbd9c3e617373697374616e743cefbd9c68795f6d6964646c653a6f70656e736f75726365efbd9c3e")
+global.rodata.def @hy_tool_open = bytes("3cefbd9c68795f73746172743a6f70656e736f75726365efbd9c3e746f6f6c3cefbd9c68795f6d6964646c653a6f70656e736f75726365efbd9c3e")
+global.rodata.def @m_think_open = bytes("3c7468696e6b3a6f70656e736f757263653e")
+global.rodata.def @m_think_close = bytes("3c2f7468696e6b3a6f70656e736f757263653e")
+global.rodata.def @m_think_empty = bytes("3c7468696e6b3a6f70656e736f757263653e3c2f7468696e6b3a6f70656e736f757263653e")
+global.rodata.def @m_tool_calls_open = bytes("3c746f6f6c5f63616c6c733a6f70656e736f757263653e")
+global.rodata.def @m_tool_calls_close = bytes("3c2f746f6f6c5f63616c6c733a6f70656e736f757263653e")
+global.rodata.def @m_tool_call_open = bytes("3c746f6f6c5f63616c6c3a6f70656e736f757263653e")
+global.rodata.def @m_tool_call_close = bytes("3c2f746f6f6c5f63616c6c3a6f70656e736f757263653e")
+global.rodata.def @m_arg_key_open = bytes("3c6172675f6b65793a6f70656e736f757263653e")
+global.rodata.def @m_arg_key_close = bytes("3c2f6172675f6b65793a6f70656e736f757263653e")
+global.rodata.def @m_arg_val_open = bytes("3c6172675f76616c75653a6f70656e736f757263653e")
+global.rodata.def @m_arg_val_close = bytes("3c2f6172675f76616c75653a6f70656e736f757263653e")
+global.rodata.def @m_tool_resp_open = bytes("3c746f6f6c5f726573706f6e73653a6f70656e736f757263653e")
+global.rodata.def @m_tool_resp_close = bytes("3c2f746f6f6c5f726573706f6e73653a6f70656e736f757263653e")
+global.rodata.def @rmode_high = bytes("3cefbd9c726561736f6e696e675f6d6f64653a6f70656e736f75726365efbd9c3e726561736f6e696e675f6566666f72743a68696768")
+global.rodata.def @rmode_nothink = bytes("3cefbd9c726561736f6e696e675f6d6f64653a6f70656e736f75726365efbd9c3e726561736f6e696e675f6566666f72743a6e6f5f7468696e6b")
+global.rodata.def @tools_hdr = bytes("2320546f6f6c730a0a596f75206d61792063616c6c206f6e65206f72206d6f72652066756e6374696f6e7320746f2061737369737420776974682074686520757365722071756572792e0a0a596f75206172652070726f766964656420776974682066756e6374696f6e207369676e6174757265732077697468696e203c746f6f6c733e3c2f746f6f6c733e20584d4c20746167733a0a3c746f6f6c733e0a")
+global.rodata.def @tools_ftr = bytes("0a3c2f746f6f6c733e0a0a466f722066756e6374696f6e2063616c6c2072657475726e732c20796f752073686f756c64206669727374207072696e74203c746f6f6c5f63616c6c733a6f70656e736f757263653e0a466f7220656163682066756e6374696f6e2063616c6c2c20796f752073686f756c642072657475726e206f626a656374206c696b653a0a3c746f6f6c5f63616c6c3a6f70656e736f757263653e7b66756e6374696f6e2d6e616d657d3c6172675f6b65793a6f70656e736f757263653e7b6172672d6b65792d317d3c2f6172675f6b65793a6f70656e736f757263653e3c6172675f76616c75653a6f70656e736f757263653e7b6172672d76616c75652d317d3c2f6172675f76616c75653a6f70656e736f757263653e3c6172675f6b65793a6f70656e736f757263653e7b6172672d6b65792d327d3c2f6172675f6b65793a6f70656e736f757263653e3c6172675f76616c75653a6f70656e736f757263653e7b6172672d76616c75652d327d3c2f6172675f76616c75653a6f70656e736f757263653e2e2e2e3c2f746f6f6c5f63616c6c3a6f70656e736f757263653e0a41742074686520656e64206f662066756e6374696f6e2063616c6c2072657475726e732c20796f752073686f756c64207072696e74203c2f746f6f6c5f63616c6c733a6f70656e736f757263653e")
+global.rodata.def @nl = bytes("0a")
+global.rodata.def @j_lbrack = bytes("5b")
+global.rodata.def @j_rbrack = bytes("5d")
+global.rodata.def @j_lbrace = bytes("7b")
+global.rodata.def @j_rbrace = bytes("7d")
+global.rodata.def @j_comma = bytes("2c")
+global.rodata.def @j_colon = bytes("3a")
+global.rodata.def @j_quote = bytes("22")
+global.rodata.def @j_rec_open = bytes("7b2274797065223a2266756e6374696f6e222c2266756e6374696f6e223a7b226e616d65223a22")
+global.rodata.def @j_rec_mid = bytes("222c22617267756d656e7473223a22")
+global.rodata.def @j_rec_close = bytes("227d7d")
+global.rodata.def @xml_call_open = bytes("3c746f6f6c5f63616c6c3e0a3c66756e6374696f6e3d")
+global.rodata.def @xml_tag_end = bytes("3e0a")
+global.rodata.def @xml_param_open = bytes("3c706172616d657465723d")
+global.rodata.def @xml_param_close = bytes("0a3c2f706172616d657465723e0a")
+global.rodata.def @xml_call_close = bytes("3c2f66756e6374696f6e3e0a3c2f746f6f6c5f63616c6c3e")
+
+// ---- String & JSON helpers ----
+
+func.def @equal(%a: buffer, %b: buffer) -> (i1) {
+  %la = buffer.length %a
+  %lb = buffer.length %b
+  %same = index.cmp eq, %la, %lb : offset
+  %r = scf.if %same -> (i1) {
+    %o0 = index.constant 0 : offset
+    %cmp = buffer.compare %a[%o0], %b[%o0], %la
+    %z = scalar.constant 0 : i32
+    %eq = scalar.cmpi eq, %cmp, %z : i32
+    scf.yield %eq : i1
+  } else {
+    %f = scalar.constant false : i1
+    scf.yield %f : i1
+  }
+  func.return %r : i1
+}
+
+func.def @join(%a: buffer, %b: buffer) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %la = buffer.length %a
+  %lb = buffer.length %b
+  %len = index.add %la, %lb : offset
+  %out = buffer.alloca<private> align(1) %len : buffer
+  buffer.copy %a[%o0], %out[%o0], %la
+  buffer.copy %b[%o0], %out[%la], %lb
+  func.return %out : buffer
+}
+
+func.def @join4(%a: buffer, %b: buffer, %c: buffer, %d: buffer) -> (buffer) {
+  %ab = func.call @join(%a, %b) : (buffer, buffer) -> (buffer)
+  %cd = func.call @join(%c, %d) : (buffer, buffer) -> (buffer)
+  %all = func.call @join(%ab, %cd) : (buffer, buffer) -> (buffer)
+  func.return %all : buffer
+}
+
+func.def @json_range(%text: buffer, %begin: i64, %length: i64) -> (buffer) {
+  %bb = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %bl = scalar.assume %length [range(%length, 0, 9223372036854775807)] : i64
+  %st = index.cast %bb : i64 to offset
+  %sz = index.cast %bl : i64 to offset
+  %o0 = index.constant 0 : offset
+  %res = buffer.alloca<private> align(1) %sz : buffer
+  buffer.copy %text[%st], %res[%o0], %sz
+  func.return %res : buffer
+}
+
+func.def @json_key(%source: buffer, %begin: i64, %length: i64) -> (buffer) {
+  %c0 = scalar.constant 0 : i64
+  %o0 = index.constant 0 : offset
+  %bl = scalar.assume %length [range(%length, 0, 9223372036854775807)] : i64
+  %cap = index.cast %bl : i64 to offset
+  %tmp = buffer.alloca<private> align(1) %cap : buffer
+  %out_len = func.call @unescape(%source, %begin, %length, %tmp, %c0) : (buffer, i64, i64, buffer, i64) -> (i64)
+  %ob = scalar.assume %out_len [range(%out_len, 0, 9223372036854775807)] : i64
+  %osz = index.cast %ob : i64 to offset
+  %res = buffer.alloca<private> align(1) %osz : buffer
+  buffer.copy %tmp[%o0], %res[%o0], %osz
+  func.return %res : buffer
+}
+
+func.def @json_lookup(%text: buffer, %begin: i64, %length: i64, %key: buffer) -> (i1, i64, i64, i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %z64 = scalar.constant 0 : i64
+  %false = scalar.constant false : i1
+  %fields, %type, %count = func.call @members_range(%text, %begin, %length) : (buffer, i64, i64) -> (buffer, i32, i64)
+  %bc = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %ext = index.cast %bc : i64 to index
+  %recs = buffer.view %fields[%origin] : buffer -> view<[%ext]x5xi64>
+  %f_out, %b_out, %l_out, %t_out = scf.for %i = [%c0 to %ext step %c1](%f = %false : i1, %vb = %z64 : i64, %vl = %z64 : i64, %vt = %z64 : i64) -> (i1, i64, i64, i64) {
+    %ib = index.assume %i [lt(%i, %ext)] : index
+    %kb = view.load %recs[%ib, 0] : view<[%ext]x5xi64> -> i64
+    %kl = view.load %recs[%ib, 1] : view<[%ext]x5xi64> -> i64
+    %k = func.call @json_key(%text, %kb, %kl) : (buffer, i64, i64) -> (buffer)
+    %hit = func.call @equal(%k, %key) : (buffer, buffer) -> (i1)
+    %rvb = view.load %recs[%ib, 2] : view<[%ext]x5xi64> -> i64
+    %rvl = view.load %recs[%ib, 3] : view<[%ext]x5xi64> -> i64
+    %rvt = view.load %recs[%ib, 4] : view<[%ext]x5xi64> -> i64
+    %nf = scalar.ori %f, %hit : i1
+    %nb = scf.select %hit, %rvb, %vb : i64
+    %nl = scf.select %hit, %rvl, %vl : i64
+    %nt = scf.select %hit, %rvt, %vt : i64
+    scf.yield %nf, %nb, %nl, %nt : i1, i64, i64, i64
+  }
+  func.return %f_out, %b_out, %l_out, %t_out : i1, i64, i64, i64
+}
+
+func.def @str_find(%hay: buffer, %ndl: buffer, %from: i64) -> (i64) {
+  %o0 = index.constant 0 : offset
+  %o1 = index.constant 1 : offset
+  %z32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %cm1 = scalar.constant -1 : i64
+  %hlen = buffer.length %hay
+  %nlen = buffer.length %ndl
+  %empty_n = index.cmp eq, %nlen, %o0 : offset
+  %res = scf.if %empty_n -> (i64) {
+    scf.yield %from : i64
+  } else {
+    %from_ok = scalar.assume %from [range(%from, 0, 9223372036854775807)] : i64
+    %start = index.cast %from_ok : i64 to offset
+    %fits = index.cmp ule, %nlen, %hlen : offset
+    %r2 = scf.if %fits -> (i64) {
+      %lim = index.sub %hlen, %nlen : offset
+      %found_pos, %found_flag = scf.while(%p = %start : offset, %fl = %z32 : i32) -> (offset, i32) {
+        %in_r = index.cmp ule, %p, %lim : offset
+        %not_f = scalar.cmpi eq, %fl, %z32 : i32
+        %go = scalar.andi %in_r, %not_f : i1
+        scf.condition %go, %p, %fl : i1, offset, i32
+      } do(%p: offset, %fl: i32) {
+        %cmp = buffer.compare %hay[%p], %ndl[%o0], %nlen
+        %hit = scalar.cmpi eq, %cmp, %z32 : i32
+        %np = index.add %p, %o1 : offset
+        %op = scf.select %hit, %p, %np : offset
+        %of = scf.select %hit, %one32, %z32 : i32
+        scf.yield %op, %of : offset, i32
+      }
+      %is_hit = scalar.cmpi ne, %found_flag, %z32 : i32
+      %pos64 = index.cast %found_pos : offset to i64
+      %ans = scf.select %is_hit, %pos64, %cm1 : i64
+      scf.yield %ans : i64
+    } else {
+      scf.yield %cm1 : i64
+    }
+    scf.yield %r2 : i64
+  }
+  func.return %res : i64
+}
+
+func.def @until_marker(%response: buffer, %m1: buffer, %m2: buffer, %previous: i64) -> (i64, i32) {
+  %o0 = index.constant 0 : offset
+  %o1 = index.constant 1 : offset
+  %z32 = scalar.constant 0 : i32
+  %c1_32 = scalar.constant 1 : i32
+  %c2_32 = scalar.constant 2 : i32
+  %c3_32 = scalar.constant 3 : i32
+  %c4_32 = scalar.constant 4 : i32
+  %len = buffer.length %response
+  %l1 = buffer.length %m1
+  %l2 = buffer.length %m2
+  %prev_ok = scalar.assume %previous [range(%previous, 0, 9223372036854775807)] : i64
+  %start = index.cast %prev_ok : i64 to offset
+
+  %pos_f, %st_f = scf.while(%p = %start : offset, %st = %z32 : i32) -> (offset, i32) {
+    %in_r = index.cmp ult, %p, %len : offset
+    %not_hit = scalar.cmpi eq, %st, %z32 : i32
+    %go = scalar.andi %in_r, %not_hit : i1
+    scf.condition %go, %p, %st : i1, offset, i32
+  } do(%p: offset, %st: i32) {
+    %rem = index.sub %len, %p : offset
+    %short1 = index.cmp ult, %rem, %l1 : offset
+    %cnt1 = scf.select %short1, %rem, %l1 : offset
+    %cmp1 = buffer.compare %response[%p], %m1[%o0], %cnt1
+    %hit1 = scalar.cmpi eq, %cmp1, %z32 : i32
+
+    %short2 = index.cmp ult, %rem, %l2 : offset
+    %cnt2 = scf.select %short2, %rem, %l2 : offset
+    %cmp2 = buffer.compare %response[%p], %m2[%o0], %cnt2
+    %hit2 = scalar.cmpi eq, %cmp2, %z32 : i32
+
+    %st1 = scf.select %short1, %c3_32, %c1_32 : i32
+    %st2 = scf.select %short2, %c4_32, %c2_32 : i32
+    %nst_a = scf.select %hit2, %st2, %z32 : i32
+    %nst = scf.select %hit1, %st1, %nst_a : i32
+    %any = scalar.ori %hit1, %hit2 : i1
+    %np_inc = index.add %p, %o1 : offset
+    %np = scf.select %any, %p, %np_inc : offset
+    scf.yield %np, %nst : offset, i32
+  }
+  %pos64 = index.cast %pos_f : offset to i64
+  func.return %pos64, %st_f : i64, i32
+}
+
+func.def @json_escape(%s: buffer) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c6 = index.constant 6 : index
+  %len_o = buffer.length %s
+  %is_empty = index.cmp eq, %len_o, %o0 : offset
+  %res = scf.if %is_empty -> (buffer) {
+    scf.yield %s : buffer
+  } else {
+    %len = index.cast %len_o : offset to index
+    %max_sz = index.mul %len, %c6 : index
+    %max_off = index.cast %max_sz : index to offset
+    %out = buffer.alloca<private> align(1) %max_off : buffer
+    %sv = buffer.view %s[%o0] : buffer -> view<[%len]xi8>
+    %ov = buffer.view %out[%o0] : buffer -> view<[%max_sz]xi8>
+    %bs = scalar.constant 92 : i8
+    %qt = scalar.constant 34 : i8
+    %cb = scalar.constant 8 : i8
+    %tb = scalar.constant 9 : i8
+    %nl = scalar.constant 10 : i8
+    %cf = scalar.constant 12 : i8
+    %cr = scalar.constant 13 : i8
+    %sp = scalar.constant 32 : i8
+    %ch_b = scalar.constant 98 : i8
+    %ch_t = scalar.constant 116 : i8
+    %ch_n = scalar.constant 110 : i8
+    %ch_f = scalar.constant 102 : i8
+    %ch_r = scalar.constant 114 : i8
+    %ch_u = scalar.constant 117 : i8
+    %ch_0 = scalar.constant 48 : i8
+    %c10 = scalar.constant 10 : i8
+    %c16 = scalar.constant 16 : i8
+    %c87 = scalar.constant 87 : i8
+    %written = scf.for %i = [%c0 to %len step %c1](%w = %c0 : index) -> (index) {
+      %ib = index.assume %i [lt(%i, %len)] : index
+      %b = view.load %sv[%ib] : view<[%len]xi8> -> i8
+      %is_bs = scalar.cmpi eq, %b, %bs : i8
+      %is_qt = scalar.cmpi eq, %b, %qt : i8
+      %is_cb = scalar.cmpi eq, %b, %cb : i8
+      %is_tb = scalar.cmpi eq, %b, %tb : i8
+      %is_nl = scalar.cmpi eq, %b, %nl : i8
+      %is_cf = scalar.cmpi eq, %b, %cf : i8
+      %is_cr = scalar.cmpi eq, %b, %cr : i8
+      %e0 = scalar.ori %is_bs, %is_qt : i1
+      %e1 = scalar.ori %is_cb, %is_tb : i1
+      %e2 = scalar.ori %is_nl, %is_cf : i1
+      %e3 = scalar.ori %e0, %e1 : i1
+      %e4 = scalar.ori %e2, %is_cr : i1
+      %short_esc = scalar.ori %e3, %e4 : i1
+      %w_ok = index.assume %w [range(%w, 0, 2147483647), lt(%w, %max_sz)] : index
+      %nw = scf.if %short_esc -> (index) {
+        view.store %bs, %ov[%w_ok] : i8, view<[%max_sz]xi8>
+        %w1_r = index.add %w_ok, %c1 : index
+        %w1 = index.assume %w1_r [range(%w1_r, 0, 2147483647), lt(%w1_r, %max_sz)] : index
+        %c_a = scf.select %is_bs, %bs, %qt : i8
+        %c_b = scf.select %is_cb, %ch_b, %c_a : i8
+        %c_c = scf.select %is_tb, %ch_t, %c_b : i8
+        %c_d = scf.select %is_nl, %ch_n, %c_c : i8
+        %c_e = scf.select %is_cf, %ch_f, %c_d : i8
+        %c_f = scf.select %is_cr, %ch_r, %c_e : i8
+        view.store %c_f, %ov[%w1] : i8, view<[%max_sz]xi8>
+        %w2 = index.add %w_ok, %c2 : index
+        scf.yield %w2 : index
+      } else {
+        %is_ctrl = scalar.cmpi ult, %b, %sp : i8
+        %nw2 = scf.if %is_ctrl -> (index) {
+          %hi = scalar.divui %b, %c16 : i8
+          %lo = scalar.remui %b, %c16 : i8
+          %hi_d = scalar.cmpi ult, %hi, %c10 : i8
+          %lo_d = scalar.cmpi ult, %lo, %c10 : i8
+          %hi_0 = scalar.addi %hi, %ch_0 : i8
+          %hi_a = scalar.addi %hi, %c87 : i8
+          %lo_0 = scalar.addi %lo, %ch_0 : i8
+          %lo_a = scalar.addi %lo, %c87 : i8
+          %hc = scf.select %hi_d, %hi_0, %hi_a : i8
+          %lc = scf.select %lo_d, %lo_0, %lo_a : i8
+          %c3 = index.constant 3 : index
+          %c4 = index.constant 4 : index
+          %c5 = index.constant 5 : index
+          %p1_r = index.add %w_ok, %c1 : index
+          %p2_r = index.add %w_ok, %c2 : index
+          %p3_r = index.add %w_ok, %c3 : index
+          %p4_r = index.add %w_ok, %c4 : index
+          %p5_r = index.add %w_ok, %c5 : index
+          %p1 = index.assume %p1_r [range(%p1_r, 0, 2147483647), lt(%p1_r, %max_sz)] : index
+          %p2 = index.assume %p2_r [range(%p2_r, 0, 2147483647), lt(%p2_r, %max_sz)] : index
+          %p3 = index.assume %p3_r [range(%p3_r, 0, 2147483647), lt(%p3_r, %max_sz)] : index
+          %p4 = index.assume %p4_r [range(%p4_r, 0, 2147483647), lt(%p4_r, %max_sz)] : index
+          %p5 = index.assume %p5_r [range(%p5_r, 0, 2147483647), lt(%p5_r, %max_sz)] : index
+          view.store %bs, %ov[%w_ok] : i8, view<[%max_sz]xi8>
+          view.store %ch_u, %ov[%p1] : i8, view<[%max_sz]xi8>
+          view.store %ch_0, %ov[%p2] : i8, view<[%max_sz]xi8>
+          view.store %ch_0, %ov[%p3] : i8, view<[%max_sz]xi8>
+          view.store %hc, %ov[%p4] : i8, view<[%max_sz]xi8>
+          view.store %lc, %ov[%p5] : i8, view<[%max_sz]xi8>
+          %w6 = index.add %w_ok, %c6 : index
+          scf.yield %w6 : index
+        } else {
+          view.store %b, %ov[%w_ok] : i8, view<[%max_sz]xi8>
+          %w1 = index.add %w_ok, %c1 : index
+          scf.yield %w1 : index
+        }
+        scf.yield %nw2 : index
+      }
+      scf.yield %nw : index
+    }
+    %w_off = index.cast %written : index to offset
+    %trimmed = buffer.alloca<private> align(1) %w_off : buffer
+    buffer.copy %out[%o0], %trimmed[%o0], %w_off
+    scf.yield %trimmed : buffer
+  }
+  func.return %res : buffer
+}
+
+// ---- 4-way concurrent file-backed Engram row staging ----
+
+func.def @stage_rows_quad(%source: i32, %k0: buffer, %k1: buffer, %k2: buffer, %k3: buffer, %target: ptr<@HalBuffer>, %requests: ptr<@HalBuffer>, %wait: ptr<@HalFence>, %b0: i64, %b1: i64, %b2: i64, %b3: i64, %bytes: i64) {
+  %f0, %o0, %l0 = func.call @table_file(%source, %k0) : (i32, buffer) -> (ref<@HalFile>, i64, i64)
+  %f1, %o1, %l1 = func.call @table_file(%source, %k1) : (i32, buffer) -> (ref<@HalFile>, i64, i64)
+  %f2, %o2, %l2 = func.call @table_file(%source, %k2) : (i32, buffer) -> (ref<@HalFile>, i64, i64)
+  %f3, %o3, %l3 = func.call @table_file(%source, %k3) : (i32, buffer) -> (ref<@HalFile>, i64, i64)
+  %h0 = ref.borrow %f0 : ref<@HalFile> -> ptr<@HalFile>
+  %h1 = ref.borrow %f1 : ref<@HalFile> -> ptr<@HalFile>
+  %h2 = ref.borrow %f2 : ref<@HalFile> -> ptr<@HalFile>
+  %h3 = ref.borrow %f3 : ref<@HalFile> -> ptr<@HalFile>
+  %files0 = view.alloca<private> : view<1xptr<@HalFile>>
+  %in0 = view.alloca<private> : view<2xi64>
+  %files1 = view.alloca<private> : view<1xptr<@HalFile>>
+  %in1 = view.alloca<private> : view<2xi64>
+  %files2 = view.alloca<private> : view<1xptr<@HalFile>>
+  %in2 = view.alloca<private> : view<2xi64>
+  %files3 = view.alloca<private> : view<1xptr<@HalFile>>
+  %in3 = view.alloca<private> : view<2xi64>
+  %bufs = view.alloca<private> : view<1xptr<@HalBuffer>>
+  %outw = view.alloca<private> : view<2xi64>
+  %z = scalar.constant 0 : i64
+  %rest = scalar.constant -1 : i64
+  %hdr = scalar.constant 64 : i64
+  %s0 = scalar.addi %b0, %hdr : i64
+  %s1 = scalar.addi %b1, %hdr : i64
+  %s2 = scalar.addi %b2, %hdr : i64
+  %s3 = scalar.addi %b3, %hdr : i64
+  view.store %h0, %files0[0] : ptr<@HalFile>, view<1xptr<@HalFile>>
+  view.store %o0, %in0[0] : i64, view<2xi64>
+  view.store %l0, %in0[1] : i64, view<2xi64>
+  view.store %h1, %files1[0] : ptr<@HalFile>, view<1xptr<@HalFile>>
+  view.store %o1, %in1[0] : i64, view<2xi64>
+  view.store %l1, %in1[1] : i64, view<2xi64>
+  view.store %h2, %files2[0] : ptr<@HalFile>, view<1xptr<@HalFile>>
+  view.store %o2, %in2[0] : i64, view<2xi64>
+  view.store %l2, %in2[1] : i64, view<2xi64>
+  view.store %h3, %files3[0] : ptr<@HalFile>, view<1xptr<@HalFile>>
+  view.store %o3, %in3[0] : i64, view<2xi64>
+  view.store %l3, %in3[1] : i64, view<2xi64>
+  view.store %target, %bufs[0] : ptr<@HalBuffer>, view<1xptr<@HalBuffer>>
+  view.store %z, %outw[0] : i64, view<2xi64>
+  view.store %rest, %outw[1] : i64, view<2xi64>
+  %d0 = func.call @read_rows(%files0, %in0, %bufs, %outw, %wait, %requests, %s0, %bytes, %requests, %b0) : (view<1xptr<@HalFile>>, view<2xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  %d1 = func.call @read_rows(%files1, %in1, %bufs, %outw, %wait, %requests, %s1, %bytes, %requests, %b1) : (view<1xptr<@HalFile>>, view<2xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  %d2 = func.call @read_rows(%files2, %in2, %bufs, %outw, %wait, %requests, %s2, %bytes, %requests, %b2) : (view<1xptr<@HalFile>>, view<2xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  %d3 = func.call @read_rows(%files3, %in3, %bufs, %outw, %wait, %requests, %s3, %bytes, %requests, %b3) : (view<1xptr<@HalFile>>, view<2xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  %r0 = ref.borrow %d0 : ref<@HalFence> -> ptr<@HalFence>
+  %r1 = ref.borrow %d1 : ref<@HalFence> -> ptr<@HalFence>
+  %r2 = ref.borrow %d2 : ref<@HalFence> -> ptr<@HalFence>
+  %r3 = ref.borrow %d3 : ref<@HalFence> -> ptr<@HalFence>
+  func.call @join_reads(%r0) : (ptr<@HalFence>)
+  func.call @join_reads(%r1) : (ptr<@HalFence>)
+  func.call @join_reads(%r2) : (ptr<@HalFence>)
+  func.call @join_reads(%r3) : (ptr<@HalFence>)
+  ref.release %d0 : ref<@HalFence>
+  ref.release %d1 : ref<@HalFence>
+  ref.release %d2 : ref<@HalFence>
+  ref.release %d3 : ref<@HalFence>
+  ref.release %f0 : ref<@HalFile>
+  ref.release %f1 : ref<@HalFile>
+  ref.release %f2 : ref<@HalFile>
+  ref.release %f3 : ref<@HalFile>
+  func.return
+}
+
+// ---- Model identity & sampling options ----
+
+func.def public @model_name() -> (buffer) {
+  %n = global.load @name : buffer
+  func.return %n : buffer
+}
+
+func.def @apply_sampling(%record: buffer, %request: buffer, %fields: buffer, %count: i64) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %view = buffer.view %record[%origin] : buffer -> view<8xi32>
+  %bc = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %ext = index.cast %bc : i64 to index
+  %recs = buffer.view %fields[%origin] : buffer -> view<[%ext]x5xi64>
+  %number = scalar.constant 1 : i64
+  %tk = global.load @temperature_key : buffer
+  %pk = global.load @top_p_key : buffer
+  %kk = global.load @top_k_key : buffer
+  %sk = global.load @seed_key : buffer
+  scf.for %i = [%c0 to %ext step %c1] {
+    %ib = index.assume %i [lt(%i, %ext)] : index
+    %kb = view.load %recs[%ib, 0] : view<[%ext]x5xi64> -> i64
+    %kl = view.load %recs[%ib, 1] : view<[%ext]x5xi64> -> i64
+    %vb = view.load %recs[%ib, 2] : view<[%ext]x5xi64> -> i64
+    %vl = view.load %recs[%ib, 3] : view<[%ext]x5xi64> -> i64
+    %vt = view.load %recs[%ib, 4] : view<[%ext]x5xi64> -> i64
+    %is_num = scalar.cmpi eq, %vt, %number : i64
+    scf.if %is_num {
+      %key = func.call @json_key(%request, %kb, %kl) : (buffer, i64, i64) -> (buffer)
+      %is_t = func.call @equal(%key, %tk) : (buffer, buffer) -> (i1)
+      %is_p = func.call @equal(%key, %pk) : (buffer, buffer) -> (i1)
+      %is_k = func.call @equal(%key, %kk) : (buffer, buffer) -> (i1)
+      %is_s = func.call @equal(%key, %sk) : (buffer, buffer) -> (i1)
+      %is_f = scalar.ori %is_t, %is_p : i1
+      scf.if %is_f {
+        %v64 = func.call @parse_f64(%request, %vb, %vl) : (buffer, i64, i64) -> (f64)
+        %v32 = scalar.fptrunc %v64 : f64 to f32
+        %bits = scalar.bitcast %v32 : f32 to i32
+        scf.if %is_t {
+          view.store %bits, %view[0] : i32, view<8xi32>
+        } else {
+          view.store %bits, %view[1] : i32, view<8xi32>
+        }
+      }
+      %is_int = scalar.ori %is_k, %is_s : i1
+      scf.if %is_int {
+        %v64 = func.call @parse_i64(%request, %vb, %vl) : (buffer, i64, i64) -> (i64)
+        scf.if %is_k {
+          %lo = scalar.constant 0 : i64
+          %hi = scalar.constant 268435455 : i64
+          %cl0 = scalar.maxsi %v64, %lo : i64
+          %cl1 = scalar.minsi %cl0, %hi : i64
+          %k32 = scalar.trunci %cl1 : i64 to i32
+          view.store %k32, %view[2] : i32, view<8xi32>
+        } else {
+          %s32 = scalar.trunci %v64 : i64 to i32
+          view.store %s32, %view[3] : i32, view<8xi32>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+func.def public @request_defaults(%options: buffer) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 32 : offset
+  %rec = buffer.alloca<private> align(4) %bytes : buffer
+  %view = buffer.view %rec[%origin] : buffer -> view<8xi32>
+  %z32 = scalar.constant 0 : i32
+  %temp = scalar.constant 0.0 : f32
+  %topp = scalar.constant 1.0 : f32
+  %rep = scalar.constant 1.0 : f32
+  %tb = scalar.bitcast %temp : f32 to i32
+  %pb = scalar.bitcast %topp : f32 to i32
+  %rb = scalar.bitcast %rep : f32 to i32
+  view.store %tb, %view[0] : i32, view<8xi32>
+  view.store %pb, %view[1] : i32, view<8xi32>
+  view.store %z32, %view[2] : i32, view<8xi32>
+  view.store %z32, %view[3] : i32, view<8xi32>
+  view.store %z32, %view[4] : i32, view<8xi32>
+  view.store %z32, %view[5] : i32, view<8xi32>
+  view.store %rb, %view[6] : i32, view<8xi32>
+  view.store %z32, %view[7] : i32, view<8xi32>
+  %olen = buffer.length %options
+  %has_opt = index.cmp ugt, %olen, %origin : offset
+  scf.if %has_opt {
+    %ob64 = index.cast %olen : offset to i64
+    %z64 = scalar.constant 0 : i64
+    %sk = global.load @sampling_key : buffer
+    %f, %sb, %sl, %st = func.call @json_lookup(%options, %z64, %ob64, %sk) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
+    %obj_t = scalar.constant 2 : i64
+    %is_obj = scalar.cmpi eq, %st, %obj_t : i64
+    %use = scalar.andi %f, %is_obj : i1
+    scf.if %use {
+      %flds, %ty, %cnt = func.call @members_range(%options, %sb, %sl) : (buffer, i64, i64) -> (buffer, i32, i64)
+      func.call @apply_sampling(%rec, %options, %flds, %cnt) : (buffer, buffer, buffer, i64)
+    }
+  }
+  func.return %rec : buffer
+}
+
+func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 32 : offset
+  %rec = buffer.alloca<private> align(4) %bytes : buffer
+  buffer.copy %defaults[%origin], %rec[%origin], %bytes
+  %view = buffer.view %rec[%origin] : buffer -> view<8xi32>
+  %n32 = scalar.trunci %nonce : i64 to i32
+  view.store %n32, %view[3] : i32, view<8xi32>
+  %flds, %ty, %cnt = func.call @members(%request) : (buffer) -> (buffer, i32, i64)
+  func.call @apply_sampling(%rec, %request, %flds, %cnt) : (buffer, buffer, buffer, i64)
+  func.return %rec : buffer
+}
+
+func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
+  %o0 = index.constant 0 : offset
+  %rb = scalar.assume %row [range(%row, 0, 3)] : i32
+  %ri = index.cast %rb : i32 to index
+  %base = index.constant 2048 : offset
+  %stride = index.constant 32 : offset
+  %rel = index.scale %ri, %stride : index, offset -> offset
+  %dst = index.add %base, %rel : offset
+  buffer.copy %options[%o0], %state[%dst], %stride
+  func.return
+}
+
+// Toggleable reasoning: none (bit 0 = 1) and high (bit 4 = 16) -> 17, default high (4).
+func.def public @chat_reasoning() -> (i32, i32, i32) {
+  %en = scalar.constant 1 : i32
+  %eff = scalar.constant 17 : i32
+  %def = scalar.constant 4 : i32
+  func.return %en, %eff, %def : i32, i32, i32
+}
+
+// ---- Hy4.1-Flash Chat Template & Tool Formatting ----
+// state bit 0 (1): leading system already emitted
+// state bit 1 (2): no_think mode (reasoning_effort == "none" or "no_think" or enable_thinking == false)
+
+func.def @detect_no_think(%request: buffer) -> (i1) {
+  %z64 = scalar.constant 0 : i64
+  %str_t = scalar.constant 0 : i64
+  %false = scalar.constant false : i1
+  %rlen_o = buffer.length %request
+  %rlen = index.cast %rlen_o : offset to i64
+  %ek = global.load @effort_key : buffer
+  %fe, %be, %le, %te = func.call @json_lookup(%request, %z64, %rlen, %ek) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
+  %is_str = scalar.cmpi eq, %te, %str_t : i64
+  %has_e = scalar.andi %fe, %is_str : i1
+  %nt0 = scf.if %has_e -> (i1) {
+    %val = func.call @json_key(%request, %be, %le) : (buffer, i64, i64) -> (buffer)
+    %ns = global.load @none_str : buffer
+    %nts = global.load @no_think_str : buffer
+    %e1 = func.call @equal(%val, %ns) : (buffer, buffer) -> (i1)
+    %e2 = func.call @equal(%val, %nts) : (buffer, buffer) -> (i1)
+    %r = scalar.ori %e1, %e2 : i1
+    scf.yield %r : i1
+  } else {
+    scf.yield %false : i1
+  }
+  func.return %nt0 : i1
+}
+
+func.def @render_tools_block(%tools: buffer) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %z64 = scalar.constant 0 : i64
+  %empty = global.load @empty : buffer
+  %flds, %ty, %cnt = func.call @members(%tools) : (buffer) -> (buffer, i32, i64)
+  %has = scalar.cmpi sgt, %cnt, %z64 : i64
+  %out = scf.if %has -> (buffer) {
+    %hdr = global.load @tools_hdr : buffer
+    %ftr = global.load @tools_ftr : buffer
+    %nl = global.load @nl : buffer
+    %bc = scalar.assume %cnt [range(%cnt, 1, 2048)] : i64
+    %ext = index.cast %bc : i64 to index
+    %recs = buffer.view %flds[%o0] : buffer -> view<[%ext]x5xi64>
+    %body = scf.for %i = [%c0 to %ext step %c1](%acc = %empty : buffer) -> (buffer) {
+      %ib = index.assume %i [lt(%i, %ext)] : index
+      %vb = view.load %recs[%ib, 2] : view<[%ext]x5xi64> -> i64
+      %vl = view.load %recs[%ib, 3] : view<[%ext]x5xi64> -> i64
+      %raw = func.call @json_range(%tools, %vb, %vl) : (buffer, i64, i64) -> (buffer)
+      %comp = func.call @compact(%raw) : (buffer) -> (buffer)
+      %is_first = index.cmp eq, %ib, %c0 : index
+      %sep = scf.select %is_first, %empty, %nl : buffer
+      %a1 = func.call @join(%acc, %sep) : (buffer, buffer) -> (buffer)
+      %a2 = func.call @join(%a1, %comp) : (buffer, buffer) -> (buffer)
+      scf.yield %a2 : buffer
+    }
+    %full = func.call @join4(%hdr, %body, %ftr, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+    scf.yield %full : buffer
+  } else {
+    scf.yield %empty : buffer
+  }
+  func.return %out : buffer
+}
+
+func.def public @chat_begin(%request: buffer, %tools: buffer) -> (buffer, i64) {
+  %origin = index.constant 0 : offset
+  %z64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %two64 = scalar.constant 2 : i64
+  %str_t = scalar.constant 0 : i64
+  %arr_t = scalar.constant 3 : i64
+  %false = scalar.constant false : i1
+  %empty = global.load @empty : buffer
+
+  %no_think = func.call @detect_no_think(%request) : (buffer) -> (i1)
+  %rm_hi = global.load @rmode_high : buffer
+  %rm_nt = global.load @rmode_nothink : buffer
+  %rmode = scf.select %no_think, %rm_nt, %rm_hi : buffer
+
+  // Check if messages[0].role == "system" with plain string content
+  %rlen_o = buffer.length %request
+  %rlen = index.cast %rlen_o : offset to i64
+  %mk = global.load @messages_key : buffer
+  %fm, %bm, %lm, %tm = func.call @json_lookup(%request, %z64, %rlen, %mk) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
+  %is_arr = scalar.cmpi eq, %tm, %arr_t : i64
+  %has_m = scalar.andi %fm, %is_arr : i1
+  %has_sys, %sys_txt = scf.if %has_m -> (i1, buffer) {
+    %elems, %et, %ec = func.call @members_range(%request, %bm, %lm) : (buffer, i64, i64) -> (buffer, i32, i64)
+    %ne = scalar.cmpi sgt, %ec, %z64 : i64
+    %fs, %st = scf.if %ne -> (i1, buffer) {
+      %recs = buffer.view %elems[%origin] : buffer -> view<1x5xi64>
+      %mb = view.load %recs[0, 2] : view<1x5xi64> -> i64
+      %ml = view.load %recs[0, 3] : view<1x5xi64> -> i64
+      %rk = global.load @role_key : buffer
+      %ck = global.load @content_key : buffer
+      %fr, %br, %lr, %tr = func.call @json_lookup(%request, %mb, %ml, %rk) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
+      %fc, %bc, %lc, %tc = func.call @json_lookup(%request, %mb, %ml, %ck) : (buffer, i64, i64, buffer) -> (i1, i64, i64, i64)
+      %role = func.call @json_key(%request, %br, %lr) : (buffer, i64, i64) -> (buffer)
+      %sr = global.load @sys_role : buffer
+      %is_s = func.call @equal(%role, %sr) : (buffer, buffer) -> (i1)
+      %is_str = scalar.cmpi eq, %tc, %str_t : i64
+      %plain = scalar.andi %fc, %is_str : i1
+      %ok = scalar.andi %is_s, %plain : i1
+      %val = scf.if %ok -> (buffer) {
+        %d = func.call @json_key(%request, %bc, %lc) : (buffer, i64, i64) -> (buffer)
+        scf.yield %d : buffer
+      } else {
+        scf.yield %empty : buffer
+      }
+      scf.yield %ok, %val : i1, buffer
+    } else {
+      scf.yield %false, %empty : i1, buffer
+    }
+    scf.yield %fs, %st : i1, buffer
+  } else {
+    scf.yield %false, %empty : i1, buffer
+  }
+
+  %tools_blk = func.call @render_tools_block(%tools) : (buffer) -> (buffer)
+  %so = global.load @hy_sys_open : buffer
+  %he = global.load @hy_end : buffer
+  %t_len = buffer.length %tools_blk
+  %has_tools = index.cmp ugt, %t_len, %origin : offset
+  %s_len = buffer.length %sys_txt
+  %has_sys_txt = index.cmp ugt, %s_len, %origin : offset
+  %need_nl = scalar.andi %has_tools, %has_sys_txt : i1
+  %nl = global.load @nl : buffer
+  %sep = scf.select %need_nl, %nl, %empty : buffer
+  %sys_body = func.call @join4(%sys_txt, %sep, %tools_blk, %rmode) : (buffer, buffer, buffer, buffer) -> (buffer)
+  %rendered = func.call @join4(%so, %sys_body, %he, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+
+  %b0 = scf.select %has_sys, %one64, %z64 : i64
+  %b1 = scf.select %no_think, %two64, %z64 : i64
+  %st_out = scalar.ori %b0, %b1 : i64
+  func.return %rendered, %st_out : buffer, i64
+}
+
+func.def public @chat_message(%raw: buffer, %role: buffer, %content: buffer, %parts: buffer, %frames: buffer, %reasoning: buffer, %calls: buffer, %state: i64, %ordinal: i64, %fields: i64, %part_count: i64) -> (buffer, i64, buffer, i64) {
+  %o0 = index.constant 0 : offset
+  %z64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %two64 = scalar.constant 2 : i64
+  %empty = global.load @empty : buffer
+  %he = global.load @hy_end : buffer
+
+  %ur = global.load @user_role : buffer
+  %ar = global.load @asst_role : buffer
+  %sr = global.load @sys_role : buffer
+  %tr = global.load @tool_role : buffer
+  %is_u = func.call @equal(%role, %ur) : (buffer, buffer) -> (i1)
+  %is_a = func.call @equal(%role, %ar) : (buffer, buffer) -> (i1)
+  %is_s = func.call @equal(%role, %sr) : (buffer, buffer) -> (i1)
+  %is_t = func.call @equal(%role, %tr) : (buffer, buffer) -> (i1)
+
+  %sys_done_b = scalar.andi %state, %one64 : i64
+  %sys_done = scalar.cmpi ne, %sys_done_b, %z64 : i64
+  %is_ord0 = scalar.cmpi eq, %ordinal, %z64 : i64
+  %skip_sys0 = scalar.andi %is_s, %is_ord0 : i1
+  %skip_sys = scalar.andi %skip_sys0, %sys_done : i1
+
+  %txt = scf.if %skip_sys -> (buffer) {
+    scf.yield %empty : buffer
+  } else {
+    %r1 = scf.if %is_u -> (buffer) {
+      %uo = global.load @hy_usr_open : buffer
+      %j = func.call @join4(%uo, %content, %he, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+      scf.yield %j : buffer
+    } else {
+      %r2 = scf.if %is_a -> (buffer) {
+        %ao = global.load @hy_asst_open : buffer
+        %nt_b = scalar.andi %state, %two64 : i64
+        %no_think = scalar.cmpi ne, %nt_b, %z64 : i64
+        %rlen = buffer.length %reasoning
+        %has_r = index.cmp ugt, %rlen, %o0 : offset
+        %nt_not = scalar.cmpi eq, %nt_b, %z64 : i64
+        %keep_r = scalar.andi %has_r, %nt_not : i1
+        %think_blk = scf.if %keep_r -> (buffer) {
+          %to = global.load @m_think_open : buffer
+          %tc = global.load @m_think_close : buffer
+          %tb = func.call @join4(%to, %reasoning, %tc, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+          scf.yield %tb : buffer
+        } else {
+          %te = global.load @m_think_empty : buffer
+          scf.yield %te : buffer
+        }
+        %clen = buffer.length %calls
+        %has_calls = index.cmp ugt, %clen, %o0 : offset
+        %calls_blk = scf.if %has_calls -> (buffer) {
+          %tco = global.load @m_tool_calls_open : buffer
+          %tcc = global.load @m_tool_calls_close : buffer
+          %cb = func.call @join4(%tco, %calls, %tcc, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+          scf.yield %cb : buffer
+        } else {
+          scf.yield %empty : buffer
+        }
+        %mid = func.call @join4(%ao, %think_blk, %content, %calls_blk) : (buffer, buffer, buffer, buffer) -> (buffer)
+        %full = func.call @join(%mid, %he) : (buffer, buffer) -> (buffer)
+        scf.yield %full : buffer
+      } else {
+        %r3 = scf.if %is_t -> (buffer) {
+          %to = global.load @hy_tool_open : buffer
+          %ro = global.load @m_tool_resp_open : buffer
+          %rc = global.load @m_tool_resp_close : buffer
+          %m = func.call @join4(%to, %ro, %content, %rc) : (buffer, buffer, buffer, buffer) -> (buffer)
+          %full = func.call @join(%m, %he) : (buffer, buffer) -> (buffer)
+          scf.yield %full : buffer
+        } else {
+          %so = global.load @hy_sys_open : buffer
+          %j = func.call @join4(%so, %content, %he, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+          scf.yield %j : buffer
+        }
+        scf.yield %r3 : buffer
+      }
+      scf.yield %r2 : buffer
+    }
+    scf.yield %r1 : buffer
+  }
+  func.return %txt, %state, %empty, %z64 : buffer, i64, buffer, i64
+}
+
+func.def public @chat_end(%state: i64) -> (buffer, i64) {
+  %z64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %two64 = scalar.constant 2 : i64
+  %ao = global.load @hy_asst_open : buffer
+  %nt_b = scalar.andi %state, %two64 : i64
+  %no_think = scalar.cmpi ne, %nt_b, %z64 : i64
+  %suffix, %init_st = scf.if %no_think -> (buffer, i64) {
+    %te = global.load @m_think_empty : buffer
+    scf.yield %te, %z64 : buffer, i64
+  } else {
+    %to = global.load @m_think_open : buffer
+    scf.yield %to, %one64 : buffer, i64
+  }
+  %out = func.call @join(%ao, %suffix) : (buffer, buffer) -> (buffer)
+  func.return %out, %init_st : buffer, i64
+}
+
+func.def public @render_tool(%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %z64 = scalar.constant 0 : i64
+  %str_t = scalar.constant 0 : i64
+  %empty = global.load @empty : buffer
+  %tco = global.load @m_tool_call_open : buffer
+  %tcc = global.load @m_tool_call_close : buffer
+  %ako = global.load @m_arg_key_open : buffer
+  %akc = global.load @m_arg_key_close : buffer
+  %avo = global.load @m_arg_val_open : buffer
+  %avc = global.load @m_arg_val_close : buffer
+
+  %flds, %ty, %cnt = func.call @members(%arguments) : (buffer) -> (buffer, i32, i64)
+  %has = scalar.cmpi sgt, %cnt, %z64 : i64
+  %args_xml = scf.if %has -> (buffer) {
+    %bc = scalar.assume %cnt [range(%cnt, 1, 2048)] : i64
+    %ext = index.cast %bc : i64 to index
+    %recs = buffer.view %flds[%o0] : buffer -> view<[%ext]x5xi64>
+    %acc_out = scf.for %i = [%c0 to %ext step %c1](%acc = %empty : buffer) -> (buffer) {
+      %ib = index.assume %i [lt(%i, %ext)] : index
+      %kb = view.load %recs[%ib, 0] : view<[%ext]x5xi64> -> i64
+      %kl = view.load %recs[%ib, 1] : view<[%ext]x5xi64> -> i64
+      %vb = view.load %recs[%ib, 2] : view<[%ext]x5xi64> -> i64
+      %vl = view.load %recs[%ib, 3] : view<[%ext]x5xi64> -> i64
+      %vt = view.load %recs[%ib, 4] : view<[%ext]x5xi64> -> i64
+      %k = func.call @json_key(%arguments, %kb, %kl) : (buffer, i64, i64) -> (buffer)
+      %is_str = scalar.cmpi eq, %vt, %str_t : i64
+      %v = scf.if %is_str -> (buffer) {
+        %dec = func.call @json_key(%arguments, %vb, %vl) : (buffer, i64, i64) -> (buffer)
+        scf.yield %dec : buffer
+      } else {
+        %raw = func.call @json_range(%arguments, %vb, %vl) : (buffer, i64, i64) -> (buffer)
+        scf.yield %raw : buffer
+      }
+      %p1 = func.call @join4(%ako, %k, %akc, %avo) : (buffer, buffer, buffer, buffer) -> (buffer)
+      %p2 = func.call @join4(%acc, %p1, %v, %avc) : (buffer, buffer, buffer, buffer) -> (buffer)
+      scf.yield %p2 : buffer
+    }
+    scf.yield %acc_out : buffer
+  } else {
+    scf.yield %empty : buffer
+  }
+  %out = func.call @join4(%tco, %name, %args_xml, %tcc) : (buffer, buffer, buffer, buffer) -> (buffer)
+  func.return %out, %z64 : buffer, i64
+}
+
+// ---- Streaming output splitting (reasoning vs content vs tool_calls) ----
+// state == 1: inside <think:opensource>...</think:opensource> (kind=2)
+// state == 0: normal content (kind=1); stops at <tool_calls:opensource> for @parse_tools
+
+func.def public @output_next(%response: buffer, %previous: i64, %state: i64, %phase: i32) -> (i64, i64, i64, i64) {
+  %c0 = scalar.constant 0 : i64
+  %c1 = scalar.constant 1 : i64
+  %c2 = scalar.constant 2 : i64
+  %z32 = scalar.constant 0 : i32
+  %c1_32 = scalar.constant 1 : i32
+  %c2_32 = scalar.constant 2 : i32
+  %c3_32 = scalar.constant 3 : i32
+  %c4_32 = scalar.constant 4 : i32
+  %len_o = buffer.length %response
+  %len = index.cast %len_o : offset to i64
+  %final = scalar.cmpi ne, %phase, %z32 : i32
+  %is_s1 = scalar.cmpi eq, %state, %c1 : i64
+
+  %kind, %beg, %end, %next = scf.if %is_s1 -> (i64, i64, i64, i64) {
+    %m1 = global.load @m_think_close : buffer
+    %m2 = global.load @m_tool_calls_open : buffer
+    %stop, %st = func.call @until_marker(%response, %m1, %m2, %previous) : (buffer, buffer, buffer, i64) -> (i64, i32)
+    %has_text = scalar.cmpi sgt, %stop, %previous : i64
+    %kr, %br, %er, %nr = scf.if %has_text -> (i64, i64, i64, i64) {
+      scf.yield %c2, %previous, %stop, %c1 : i64, i64, i64, i64
+    } else {
+      %is_m1 = scalar.cmpi eq, %st, %c1_32 : i32
+      %is_m2 = scalar.cmpi eq, %st, %c2_32 : i32
+      %is_p1 = scalar.cmpi eq, %st, %c3_32 : i32
+      %is_p2 = scalar.cmpi eq, %st, %c4_32 : i32
+      %is_pf = scalar.ori %is_p1, %is_p2 : i1
+      %drop_pf = scalar.andi %is_pf, %final : i1
+      %k1, %b1, %e1, %n1 = scf.if %is_m1 -> (i64, i64, i64, i64) {
+        %m1_len_o = buffer.length %m1
+        %m1_len = index.cast %m1_len_o : offset to i64
+        %after = scalar.addi %previous, %m1_len : i64
+        scf.yield %c0, %previous, %after, %c0 : i64, i64, i64, i64
+      } else {
+        %k2, %b2, %e2, %n2 = scf.if %is_m2 -> (i64, i64, i64, i64) {
+          scf.yield %c0, %previous, %previous, %c1 : i64, i64, i64, i64
+        } else {
+          %k3, %b3, %e3, %n3 = scf.if %drop_pf -> (i64, i64, i64, i64) {
+            scf.yield %c0, %previous, %len, %c1 : i64, i64, i64, i64
+          } else {
+            scf.yield %c2, %previous, %previous, %c1 : i64, i64, i64, i64
+          }
+          scf.yield %k3, %b3, %e3, %n3 : i64, i64, i64, i64
+        }
+        scf.yield %k2, %b2, %e2, %n2 : i64, i64, i64, i64
+      }
+      scf.yield %k1, %b1, %e1, %n1 : i64, i64, i64, i64
+    }
+    scf.yield %kr, %br, %er, %nr : i64, i64, i64, i64
+  } else {
+    %m1 = global.load @m_think_open : buffer
+    %m2 = global.load @m_tool_calls_open : buffer
+    %stop, %st = func.call @until_marker(%response, %m1, %m2, %previous) : (buffer, buffer, buffer, i64) -> (i64, i32)
+    %has_text = scalar.cmpi sgt, %stop, %previous : i64
+    %kr, %br, %er, %nr = scf.if %has_text -> (i64, i64, i64, i64) {
+      scf.yield %c1, %previous, %stop, %c0 : i64, i64, i64, i64
+    } else {
+      %is_m1 = scalar.cmpi eq, %st, %c1_32 : i32
+      %is_m2 = scalar.cmpi eq, %st, %c2_32 : i32
+      %is_p1 = scalar.cmpi eq, %st, %c3_32 : i32
+      %is_p2 = scalar.cmpi eq, %st, %c4_32 : i32
+      %is_pf = scalar.ori %is_p1, %is_p2 : i1
+      %drop_pf = scalar.andi %is_pf, %final : i1
+      %k1, %b1, %e1, %n1 = scf.if %is_m1 -> (i64, i64, i64, i64) {
+        %m1_len_o = buffer.length %m1
+        %m1_len = index.cast %m1_len_o : offset to i64
+        %after = scalar.addi %previous, %m1_len : i64
+        scf.yield %c0, %previous, %after, %c1 : i64, i64, i64, i64
+      } else {
+        %k2, %b2, %e2, %n2 = scf.if %is_m2 -> (i64, i64, i64, i64) {
+          scf.yield %c1, %previous, %previous, %c0 : i64, i64, i64, i64
+        } else {
+          %k3, %b3, %e3, %n3 = scf.if %drop_pf -> (i64, i64, i64, i64) {
+            scf.yield %c0, %previous, %len, %c0 : i64, i64, i64, i64
+          } else {
+            scf.yield %c1, %previous, %previous, %c0 : i64, i64, i64, i64
+          }
+          scf.yield %k3, %b3, %e3, %n3 : i64, i64, i64, i64
+        }
+        scf.yield %k2, %b2, %e2, %n2 : i64, i64, i64, i64
+      }
+      scf.yield %k1, %b1, %e1, %n1 : i64, i64, i64, i64
+    }
+    scf.yield %kr, %br, %er, %nr : i64, i64, i64, i64
+  }
+  func.return %kind, %beg, %end, %next : i64, i64, i64, i64
+}
+
+// Translate complete Hy4.1 XML tool calls into Qwen3 XML for host tools.parse_xml:
+//   <tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource>...</tool_call:opensource>
+// -> <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+func.def @hy41_calls_to_xml(%response: buffer) -> (buffer) {
+  %c0 = scalar.constant 0 : i64
+  %c1 = scalar.constant 1 : i64
+  %tco = global.load @m_tool_call_open : buffer
+  %tcc = global.load @m_tool_call_close : buffer
+  %ako = global.load @m_arg_key_open : buffer
+  %akc = global.load @m_arg_key_close : buffer
+  %avo = global.load @m_arg_val_open : buffer
+  %avc = global.load @m_arg_val_close : buffer
+  %tco_l_o = buffer.length %tco
+  %tco_l = index.cast %tco_l_o : offset to i64
+  %tcc_l_o = buffer.length %tcc
+  %tcc_l = index.cast %tcc_l_o : offset to i64
+  %ako_l_o = buffer.length %ako
+  %ako_l = index.cast %ako_l_o : offset to i64
+  %akc_l_o = buffer.length %akc
+  %akc_l = index.cast %akc_l_o : offset to i64
+  %avo_l_o = buffer.length %avo
+  %avo_l = index.cast %avo_l_o : offset to i64
+  %avc_l_o = buffer.length %avc
+  %avc_l = index.cast %avc_l_o : offset to i64
+
+  %empty = global.load @empty : buffer
+  %first = func.call @str_find(%response, %tco, %c0) : (buffer, buffer, i64) -> (i64)
+  %has_any = scalar.cmpi sge, %first, %c0 : i64
+  %out = scf.if %has_any -> (buffer) {
+    %x_open = global.load @xml_call_open : buffer
+    %x_tend = global.load @xml_tag_end : buffer
+    %x_po = global.load @xml_param_open : buffer
+    %x_pc = global.load @xml_param_close : buffer
+    %x_close = global.load @xml_call_close : buffer
+    %nl = global.load @nl : buffer
+
+    %xml_f, %pos_f, %cnt_f = scf.while(%acc = %empty : buffer, %pos = %first : i64, %cnt = %c0 : i64) -> (buffer, i64, i64) {
+      %go = scalar.cmpi sge, %pos, %c0 : i64
+      scf.condition %go, %acc, %pos, %cnt : i1, buffer, i64, i64
+    } do(%acc: buffer, %pos: i64, %cnt: i64) {
+      %body_beg = scalar.addi %pos, %tco_l : i64
+      %body_end = func.call @str_find(%response, %tcc, %body_beg) : (buffer, buffer, i64) -> (i64)
+      %has_end = scalar.cmpi sge, %body_end, %c0 : i64
+      %na, %np, %nc = scf.if %has_end -> (buffer, i64, i64) {
+        %first_ak = func.call @str_find(%response, %ako, %body_beg) : (buffer, buffer, i64) -> (i64)
+        %ak_in0 = scalar.cmpi sge, %first_ak, %c0 : i64
+        %ak_in1 = scalar.cmpi slt, %first_ak, %body_end : i64
+        %has_ak = scalar.andi %ak_in0, %ak_in1 : i1
+        %name_end = scf.select %has_ak, %first_ak, %body_end : i64
+        %name_len = scalar.subi %name_end, %body_beg : i64
+        %has_name = scalar.cmpi sgt, %name_len, %c0 : i64
+        %after_blk = scalar.addi %body_end, %tcc_l : i64
+        %next_pos = func.call @str_find(%response, %tco, %after_blk) : (buffer, buffer, i64) -> (i64)
+        %ra, %rcnt = scf.if %has_name -> (buffer, i64) {
+          %name_raw = func.call @json_range(%response, %body_beg, %name_len) : (buffer, i64, i64) -> (buffer)
+          %call_hdr = func.call @join4(%x_open, %name_raw, %x_tend, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+          %ap_init = scf.select %has_ak, %first_ak, %body_end : i64
+          %params_a, %_ap = scf.while(%oa = %call_hdr : buffer, %ap = %ap_init : i64) -> (buffer, i64) {
+            %g0 = scalar.cmpi sge, %ap, %c0 : i64
+            %g1 = scalar.cmpi slt, %ap, %body_end : i64
+            %go_a = scalar.andi %g0, %g1 : i1
+            scf.condition %go_a, %oa, %ap : i1, buffer, i64
+          } do(%oa: buffer, %ap: i64) {
+            %kb = scalar.addi %ap, %ako_l : i64
+            %ke = func.call @str_find(%response, %akc, %kb) : (buffer, buffer, i64) -> (i64)
+            %ke_ok0 = scalar.cmpi sge, %ke, %c0 : i64
+            %ke_ok1 = scalar.cmpi slt, %ke, %body_end : i64
+            %ke_ok = scalar.andi %ke_ok0, %ke_ok1 : i1
+            %noa, %nap = scf.if %ke_ok -> (buffer, i64) {
+              %av_s = scalar.addi %ke, %akc_l : i64
+              %avo_p = func.call @str_find(%response, %avo, %av_s) : (buffer, buffer, i64) -> (i64)
+              %avo_ok0 = scalar.cmpi sge, %avo_p, %c0 : i64
+              %avo_ok1 = scalar.cmpi slt, %avo_p, %body_end : i64
+              %avo_ok = scalar.andi %avo_ok0, %avo_ok1 : i1
+              %ro1, %rp1 = scf.if %avo_ok -> (buffer, i64) {
+                %vb = scalar.addi %avo_p, %avo_l : i64
+                %ve = func.call @str_find(%response, %avc, %vb) : (buffer, buffer, i64) -> (i64)
+                %ve_ok0 = scalar.cmpi sge, %ve, %c0 : i64
+                %ve_ok1 = scalar.cmpi sle, %ve, %body_end : i64
+                %ve_ok = scalar.andi %ve_ok0, %ve_ok1 : i1
+                %ro2, %rp2 = scf.if %ve_ok -> (buffer, i64) {
+                  %kl = scalar.subi %ke, %kb : i64
+                  %vl = scalar.subi %ve, %vb : i64
+                  %kr = func.call @json_range(%response, %kb, %kl) : (buffer, i64, i64) -> (buffer)
+                  %vr = func.call @json_range(%response, %vb, %vl) : (buffer, i64, i64) -> (buffer)
+                  %p1 = func.call @join4(%oa, %x_po, %kr, %x_tend) : (buffer, buffer, buffer, buffer) -> (buffer)
+                  %p2 = func.call @join4(%p1, %vr, %x_pc, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+                  %after_v = scalar.addi %ve, %avc_l : i64
+                  %next_ak = func.call @str_find(%response, %ako, %after_v) : (buffer, buffer, i64) -> (i64)
+                  scf.yield %p2, %next_ak : buffer, i64
+                } else {
+                  scf.yield %oa, %body_end : buffer, i64
+                }
+                scf.yield %ro2, %rp2 : buffer, i64
+              } else {
+                scf.yield %oa, %body_end : buffer, i64
+              }
+              scf.yield %ro1, %rp1 : buffer, i64
+            } else {
+              scf.yield %oa, %body_end : buffer, i64
+            }
+            scf.yield %noa, %nap : buffer, i64
+          }
+          %need_nl = scalar.cmpi sgt, %cnt, %c0 : i64
+          %sep = scf.select %need_nl, %nl, %empty : buffer
+          %full = func.call @join4(%acc, %sep, %params_a, %x_close) : (buffer, buffer, buffer, buffer) -> (buffer)
+          %nc1 = scalar.addi %cnt, %c1 : i64
+          scf.yield %full, %nc1 : buffer, i64
+        } else {
+          scf.yield %acc, %cnt : buffer, i64
+        }
+        scf.yield %ra, %next_pos, %rcnt : buffer, i64, i64
+      } else {
+        %cm1 = scalar.constant -1 : i64
+        scf.yield %acc, %cm1, %cnt : buffer, i64, i64
+      }
+      scf.yield %na, %np, %nc : buffer, i64, i64
+    }
+    scf.yield %xml_f : buffer
+  } else {
+    scf.yield %empty : buffer
+  }
+  func.return %out : buffer
+}
+
+// Parse Hy4.1 XML tool calls via host tools.parse_xml so declared JSON Schema
+// parameter types (integer, number, boolean, array, object, null, numeric strings)
+// are preserved accurately.
+func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %z64 = scalar.constant 0 : i64
+  %sf, %st, %sc = func.call @members(%schemas) : (buffer) -> (buffer, i32, i64)
+  %has_schemas = scalar.cmpi ne, %sc, %z64 : i64
+  %rlen = buffer.length %response
+  %has_resp = index.cmp ne, %rlen, %o0 : offset
+  %can_parse = scalar.andi %has_schemas, %has_resp : i1
+  %out = scf.if %can_parse -> (buffer) {
+    %xml = func.call @hy41_calls_to_xml(%response) : (buffer) -> (buffer)
+    %xlen = buffer.length %xml
+    %has_xml = index.cmp ne, %xlen, %o0 : offset
+    %parsed = scf.if %has_xml -> (buffer) {
+      %recs = func.call @parse_xml(%schemas, %xml, %truncated) : (buffer, buffer, i64) -> (buffer)
+      scf.yield %recs : buffer
+    } else {
+      %ea0 = global.load @empty_arr : buffer
+      scf.yield %ea0 : buffer
+    }
+    scf.yield %parsed : buffer
+  } else {
+    %ea = global.load @empty_arr : buffer
+    scf.yield %ea : buffer
+  }
+  func.return %out : buffer
+}
+
+func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buffer, %reasoning: buffer, %tools: buffer, %initial_state: i64, %final_state: i64) -> (buffer, i32) {
+  %o0 = index.constant 0 : offset
+  %c1_i64 = scalar.constant 1 : i64
+  %empty = global.load @empty : buffer
+  %eos = global.load @hy_end : buffer
+  %rlen = buffer.length %reasoning
+  %has_r = index.cmp ugt, %rlen, %o0 : offset
+  %init_think = scalar.cmpi eq, %initial_state, %c1_i64 : i64
+  %think_part = scf.if %init_think -> (buffer) {
+    %tc = global.load @m_think_close : buffer
+    %b = func.call @join(%reasoning, %tc) : (buffer, buffer) -> (buffer)
+    scf.yield %b : buffer
+  } else {
+    %b2 = scf.if %has_r -> (buffer) {
+      %to = global.load @m_think_open : buffer
+      %tc = global.load @m_think_close : buffer
+      %b = func.call @join4(%to, %reasoning, %tc, %empty) : (buffer, buffer, buffer, buffer) -> (buffer)
+      scf.yield %b : buffer
+    } else {
+      scf.yield %empty : buffer
+    }
+    scf.yield %b2 : buffer
+  }
+  %ans = func.call @join4(%prompt, %think_part, %content, %tools) : (buffer, buffer, buffer, buffer) -> (buffer)
+  %res = func.call @join(%ans, %eos) : (buffer, buffer) -> (buffer)
+  %closed = scalar.cmpi ne, %final_state, %c1_i64 : i64
+  %plen = buffer.length %prompt
+  %alen = buffer.length %ans
+  %glen = index.sub %alen, %plen : offset
+  %rsplen = buffer.length %response
+  %same_len = index.cmp eq, %glen, %rsplen : offset
+  %ident = scf.if %same_len -> (i1) {
+    %z32 = scalar.constant 0 : i32
+    %cmp = buffer.compare %ans[%plen], %response[%o0], %rsplen
+    %eq = scalar.cmpi eq, %cmp, %z32 : i32
+    scf.yield %eq : i1
+  } else {
+    %f = scalar.constant false : i1
+    scf.yield %f : i1
+  }
+  %keep = scalar.andi %closed, %ident : i1
+  %k32 = scalar.extui %keep : i1 to i32
+  func.return %res, %k32 : buffer, i32
+}
+
+// ---- Tokenization & Execution Control ----
+
+func.def public @prepare_input(%text: buffer, %markers: buffer, %marker_count: i64, %format: i32, %boundary: i32, %capacity: i64) -> (buffer, i64, buffer) {
+  %flags = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i64
+  %probe = scalar.addi %capacity, %one : i64
+  %toks, %cnt = func.call @encode(%text, %flags, %probe) : (buffer, i32, i64) -> (buffer, i64)
+  %fits = scalar.cmpi ule, %cnt, %capacity : i64
+  %ok = scalar.extui %fits : i1 to i32
+  %err = global.load @too_long : buffer
+  func.call @require(%ok, %err) : (i32, buffer)
+  %empty = global.load @empty : buffer
+  func.return %toks, %cnt, %empty : buffer, i64, buffer
+}
+
+func.def public @encode_state(%bindings: buffer, %count: i32, %origins: buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %cnt_b = scalar.assume %count [range(%count, 0, 4)] : i32
+  %n = index.cast %cnt_b : i32 to index
+  %bytes = buffer.length %origins
+  %bytes64 = index.cast %bytes : offset to i64
+  %stride = scalar.constant 40 : i64
+  %extent = scalar.divui %bytes64, %stride : i64
+  %capacity = index.cast %extent : i64 to index
+  %src = buffer.view %bindings[%o0] : buffer -> view<[%n]x4xi64>
+  %dst = buffer.view %origins[%o0] : buffer -> view<[%capacity]x5xi64>
+  scf.for %i = [%c0 to %n step %c1] {
+    %ib = index.assume %i [lt(%i, %n)] : index
+    %id = view.load %src[%ib, 0] : view<[%n]x4xi64> -> i64
+    %bounded = scalar.assume %id [range(%id, 0, 3)] : i64
+    %idx = index.cast %bounded : i64 to index
+    %row = index.assume %idx [lt(%idx, %capacity)] : index
+    %reader = view.load %src[%ib, 1] : view<[%n]x4xi64> -> i64
+    %writer = view.load %src[%ib, 2] : view<[%n]x4xi64> -> i64
+    %frontier = view.load %src[%ib, 3] : view<[%n]x4xi64> -> i64
+    view.store %reader, %dst[%row, 0] : i64, view<[%capacity]x5xi64>
+    view.store %writer, %dst[%row, 1] : i64, view<[%capacity]x5xi64>
+    view.store %frontier, %dst[%row, 3] : i64, view<[%capacity]x5xi64>
+  }
+  func.return
+}
+
+func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
+  %o0 = index.constant 0 : offset
+  %o16 = index.constant 16 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c9 = index.constant 9 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  %c4_i64 = scalar.constant 4 : i64
+  %hdr = buffer.view %metadata[%o0] : buffer -> view<4xi32>
+  view.store %first_count, %hdr[0] : i32, view<4xi32>
+  view.store %eos, %hdr[1] : i32, view<4xi32>
+  view.store %c0_i32, %hdr[2] : i32, view<4xi32>
+
+  %fc_b = scalar.assume %first_count [range(%first_count, 0, 8192)] : i32
+  %n_sp = index.cast %fc_b : i32 to index
+  %plv = buffer.view %plan[%o0] : buffer -> view<[%n_sp]x9xi32>
+  %dev = buffer.view %metadata[%o16] : buffer -> view<[%n_sp]x9xi32>
+  %samp_base = index.constant 2048 : offset
+  %samp_stride = index.constant 32 : offset
+
+  %total = scf.for %s = [%c0 to %n_sp step %c1](%cursor = %c0_i32 : i32) -> (i32) {
+    %sb = index.assume %s [lt(%s, %n_sp)] : index
+    scf.for %k = [%c0 to %c9 step %c1] unroll {
+      %kb = index.assume %k [range(%k, 0, 8)] : index
+      %v = view.load %plv[%sb, %kb] : view<[%n_sp]x9xi32> -> i32
+      view.store %v, %dev[%sb, %kb] : i32, view<[%n_sp]x9xi32>
+    }
+    %len = view.load %plv[%sb, 0] : view<[%n_sp]x9xi32> -> i32
+    %row32 = view.load %plv[%sb, 3] : view<[%n_sp]x9xi32> -> i32
+    %pflags = view.load %plv[%sb, 6] : view<[%n_sp]x9xi32> -> i32
+    %credit = view.load %plv[%sb, 7] : view<[%n_sp]x9xi32> -> i32
+    %is_spec = scalar.cmpi ne, %credit, %c0_i32 : i32
+    %c4_i32 = scalar.constant 4 : i32
+    %c8_i32 = scalar.constant 8 : i32
+    %cred_sh = scalar.shli %credit, %c8_i32 : i32
+    %spec_bits = scalar.ori %cred_sh, %c4_i32 : i32
+    %marked = scalar.ori %pflags, %spec_bits : i32
+    %dflags = scf.select %is_spec, %marked, %pflags : i32
+    %rb = scalar.assume %row32 [range(%row32, 0, 3)] : i32
+    %ri = index.cast %rb : i32 to index
+    %srel = index.scale %ri, %samp_stride : index, offset -> offset
+    %sat = index.add %samp_base, %srel : offset
+    %srec = buffer.view %control_state[%sat] : buffer -> view<8xi32>
+    %temp = view.load %srec[0] : view<8xi32> -> i32
+    %topp = view.load %srec[1] : view<8xi32> -> i32
+    %topk = view.load %srec[2] : view<8xi32> -> i32
+    %seed = view.load %srec[3] : view<8xi32> -> i32
+    // Device copy carries sampling parameters in span fields 2, 5, 7, 8, packed cursor in 4,
+    // and speculative flag bit 2 (4) + output credit in bits 8..15 of field 6.
+    view.store %temp, %dev[%sb, 2] : i32, view<[%n_sp]x9xi32>
+    view.store %cursor, %dev[%sb, 4] : i32, view<[%n_sp]x9xi32>
+    view.store %topp, %dev[%sb, 5] : i32, view<[%n_sp]x9xi32>
+    view.store %dflags, %dev[%sb, 6] : i32, view<[%n_sp]x9xi32>
+    view.store %topk, %dev[%sb, 7] : i32, view<[%n_sp]x9xi32>
+    view.store %seed, %dev[%sb, 8] : i32, view<[%n_sp]x9xi32>
+    %next_cur = scalar.addi %cursor, %len : i32
+    scf.yield %next_cur : i32
+  }
+  view.store %total, %hdr[3] : i32, view<4xi32>
+
+  %ic_b = scalar.assume %input_count [range(%input_count, 0, 8192)] : i32
+  %ic64 = scalar.extui %ic_b : i32 to i64
+  %in_bytes = scalar.muli %ic64, %c4_i64 : i64
+  %in_off = index.cast %in_bytes : i64 to offset
+  buffer.copy %inputs[%o0], %tokens[%o0], %in_off
+
+  %tok_len_off = buffer.length %tokens
+  %tok_len_b = index.cast %tok_len_off : offset to index
+  %c4_idx = index.constant 4 : index
+  %words = index.div %tok_len_b, %c4_idx : index
+  %flat = buffer.view %tokens[%o0] : buffer -> view<[%words]xi32>
+  scf.for %r = [%c0 to %n_sp step %c1] {
+    %last = index.sub %n_sp, %c1 : index
+    %s = index.sub %last, %r : index
+    %sb = index.assume %s [lt(%s, %n_sp)] : index
+    %len32 = view.load %plv[%sb, 0] : view<[%n_sp]x9xi32> -> i32
+    %beg32 = view.load %plv[%sb, 4] : view<[%n_sp]x9xi32> -> i32
+    %knw32 = view.load %plv[%sb, 5] : view<[%n_sp]x9xi32> -> i32
+    %cur32 = view.load %dev[%sb, 4] : view<[%n_sp]x9xi32> -> i32
+    %len_b = scalar.assume %len32 [range(%len32, 0, 8192)] : i32
+    %beg_b = scalar.assume %beg32 [range(%beg32, 0, 8191)] : i32
+    %knw_b = scalar.assume %knw32 [range(%knw32, 0, 8192)] : i32
+    %cur_b = scalar.assume %cur32 [range(%cur32, 0, 8191)] : i32
+    %len_i = index.cast %len_b : i32 to index
+    %beg_i = index.cast %beg_b : i32 to index
+    %knw_i = index.cast %knw_b : i32 to index
+    %cur_i = index.cast %cur_b : i32 to index
+    %moves = scalar.cmpi ne, %beg32, %cur32 : i32
+    scf.if %moves {
+      scf.for %q = [%c0 to %knw_i step %c1] {
+        %kl = index.sub %knw_i, %c1 : index
+        %j = index.sub %kl, %q : index
+        %si_r = index.add %beg_i, %j : index
+        %di_r = index.add %cur_i, %j : index
+        %si = index.assume %si_r [lt(%si_r, %words)] : index
+        %di = index.assume %di_r [lt(%di_r, %words)] : index
+        %tv = view.load %flat[%si] : view<[%words]xi32> -> i32
+        view.store %tv, %flat[%di] : i32, view<[%words]xi32>
+      }
+    }
+    scf.for %j = [%knw_i to %len_i step %c1] {
+      %di_r = index.add %cur_i, %j : index
+      %di = index.assume %di_r [lt(%di_r, %words)] : index
+      view.store %c0_i32, %flat[%di] : i32, view<[%words]xi32>
+    }
+  }
+  %tot_b = scalar.assume %total [range(%total, 0, 8192)] : i32
+  %tot64 = scalar.extui %tot_b : i32 to i64
+  %tok_bytes = scalar.muli %tot64, %c4_i64 : i64
+
+  %tr_off = index.constant 8 : offset
+  %tr = buffer.view %control_state[%tr_off] : buffer -> view<2x5xi64>
+  %meta_rec = scalar.constant 36 : i64
+  %fc64 = scalar.extui %fc_b : i32 to i64
+  %m_body = scalar.muli %fc64, %meta_rec : i64
+  %m_hdr = scalar.constant 16 : i64
+  %m_tot = scalar.addi %m_hdr, %m_body : i64
+  view.store %c0_i64, %tr[0, 0] : i64, view<2x5xi64>
+  view.store %c0_i64, %tr[0, 1] : i64, view<2x5xi64>
+  view.store %c0_i64, %tr[0, 2] : i64, view<2x5xi64>
+  view.store %c0_i64, %tr[0, 3] : i64, view<2x5xi64>
+  view.store %m_tot, %tr[0, 4] : i64, view<2x5xi64>
+  view.store %c1_i64, %tr[1, 0] : i64, view<2x5xi64>
+  view.store %c0_i64, %tr[1, 1] : i64, view<2x5xi64>
+  view.store %c1_i64, %tr[1, 2] : i64, view<2x5xi64>
+  view.store %c0_i64, %tr[1, 3] : i64, view<2x5xi64>
+  view.store %tok_bytes, %tr[1, 4] : i64, view<2x5xi64>
+  %begin = scalar.constant 8 : i64
+  %size = scalar.constant 80 : i64
+  func.return %first_count, %control_state, %begin, %size : i32, buffer, i64, i64
+}
+
+func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c5 = index.constant 5 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %prog_bytes = buffer.length %progress
+  buffer.fill %c0_i32, %progress[%o0], %prog_bytes : i32
+  %cnt_b = scalar.assume %count [range(%count, 0, 8192)] : i32
+  %n = index.cast %cnt_b : i32 to index
+  %plv = buffer.view %plan[%o0] : buffer -> view<[%n]x9xi32>
+  %prog = buffer.view %progress[%o0] : buffer -> view<[%n]x21xi32>
+  %is_ver = scalar.cmpi ne, %verified, %c0_i32 : i32
+  scf.if %is_ver {
+    %recs = buffer.view %first_results[%o0] : buffer -> view<[%n]x10xi32>
+    scf.for %i = [%c0 to %n step %c1] {
+      %ib = index.assume %i [lt(%i, %n)] : index
+      %consumed = view.load %recs[%ib, 0] : view<[%n]x10xi32> -> i32
+      %outputs = view.load %recs[%ib, 1] : view<[%n]x10xi32> -> i32
+      %credit = view.load %plv[%ib, 7] : view<[%n]x9xi32> -> i32
+      %spec = scalar.cmpi ne, %credit, %c0_i32 : i32
+      %known = scf.select %spec, %c0_i32, %consumed : i32
+      %ver_f = scalar.extui %spec : i1 to i32
+      %source = view.load %plv[%ib, 2] : view<[%n]x9xi32> -> i32
+      %advance = scalar.addi %consumed, %consumed : i32
+      %next = scalar.addi %source, %advance : i32
+      view.store %consumed, %prog[%ib, 0] : i32, view<[%n]x21xi32>
+      view.store %known, %prog[%ib, 1] : i32, view<[%n]x21xi32>
+      view.store %outputs, %prog[%ib, 2] : i32, view<[%n]x21xi32>
+      view.store %ver_f, %prog[%ib, 3] : i32, view<[%n]x21xi32>
+      view.store %next, %prog[%ib, 4] : i32, view<[%n]x21xi32>
+      %out_b = scalar.assume %outputs [range(%outputs, 0, 8)] : i32
+      %out_ext = index.cast %out_b : i32 to index
+      scf.for %j = [%c0 to %out_ext step %c1] {
+        %src = index.add %j, %c2 : index
+        %dst = index.add %j, %c5 : index
+        %src_b = index.assume %src [range(%src, 2, 9)] : index
+        %dst_b = index.assume %dst [range(%dst, 5, 12)] : index
+        %tok = view.load %recs[%ib, %src_b] : view<[%n]x10xi32> -> i32
+        view.store %tok, %prog[%ib, %dst_b] : i32, view<[%n]x21xi32>
+      }
+    }
+  } else {
+    %ord = buffer.view %ordinary[%o0] : buffer -> view<[%n]xi32>
+    scf.for %i = [%c0 to %n step %c1] {
+      %ib = index.assume %i [lt(%i, %n)] : index
+      %len = view.load %plv[%ib, 0] : view<[%n]x9xi32> -> i32
+      %source = view.load %plv[%ib, 2] : view<[%n]x9xi32> -> i32
+      %advance = scalar.addi %len, %len : i32
+      %next = scalar.addi %source, %advance : i32
+      %flags = view.load %plv[%ib, 6] : view<[%n]x9xi32> -> i32
+      %emit = scalar.andi %flags, %c1_i32 : i32
+      %tok = view.load %ord[%ib] : view<[%n]xi32> -> i32
+      view.store %len, %prog[%ib, 0] : i32, view<[%n]x21xi32>
+      view.store %len, %prog[%ib, 1] : i32, view<[%n]x21xi32>
+      view.store %emit, %prog[%ib, 2] : i32, view<[%n]x21xi32>
+      view.store %c0_i32, %prog[%ib, 3] : i32, view<[%n]x21xi32>
+      view.store %next, %prog[%ib, 4] : i32, view<[%n]x21xi32>
+      view.store %tok, %prog[%ib, 5] : i32, view<[%n]x21xi32>
+    }
+  }
+  func.return
+}
+
+func.def public @publish_epoch_pc(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer) {
+  func.call @publish_epoch(%control_state, %plan, %media_plan, %count, %first_media_count, %next_media_count, %verified, %continues, %next_speculative, %ordinary, %first_results, %next_results, %progress) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, buffer, buffer, buffer, buffer, buffer)
+  %o0 = index.constant 0 : offset
+  %c0_i32 = scalar.constant 0 : i32
+  %pc_bytes = buffer.length %proposal_counts
+  buffer.fill %c0_i32, %proposal_counts[%o0], %pc_bytes : i32
+  %ver_pc = scalar.cmpi ne, %verified, %c0_i32 : i32
+  scf.if %ver_pc {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c7_32 = scalar.constant 7 : i32
+    %c8_32 = scalar.constant 8 : i32
+    %cnt_b = scalar.assume %count [range(%count, 1, 8192)] : i32
+    %len_i = index.cast %cnt_b : i32 to index
+    %recs = buffer.view %first_results[%o0] : buffer -> view<[%len_i]x10xi32>
+    %pout = buffer.view %proposal_counts[%o0] : buffer -> view<[%len_i]xi32>
+    scf.for %i = [%c0 to %len_i step %c1] {
+      %ib = index.assume %i [lt(%i, %len_i)] : index
+      %outs = view.load %recs[%ib, 1] : view<[%len_i]x10xi32> -> i32
+      %slot9 = view.load %recs[%ib, 9] : view<[%len_i]x10xi32> -> i32
+      %is8 = scalar.cmpi eq, %outs, %c8_32 : i32
+      %nc = scf.select %is8, %c7_32, %slot9 : i32
+      view.store %nc, %pout[%ib] : i32, view<[%len_i]xi32>
+    }
+  }
+  func.return
+}
+
+func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %epoch_count: i32, %continuation_shape: i32, %continuation_proposes: i32, %first_media_count: i32, %next_media_count: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %carry: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>, %next_results: ptr<@HalBuffer>) -> (i64) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c0_i64 = scalar.constant 0 : i64
+  %sh_b = scalar.assume %shape [range(%shape, 0, 127)] : i32
+  %sh_i = index.cast %sh_b : i32 to index
+  %adv_off = index.constant 128 : offset
+  %ver_off = index.constant 640 : offset
+  %wrm_off = index.constant 1152 : offset
+  %drf_off = index.constant 1664 : offset
+  %adv_v = buffer.view %control_state[%adv_off] : buffer -> view<128xi32>
+  %ver_v = buffer.view %control_state[%ver_off] : buffer -> view<128xi32>
+  %wrm_v = buffer.view %control_state[%wrm_off] : buffer -> view<128xi32>
+  %drf_v = buffer.view %control_state[%drf_off] : buffer -> view<4xi32>
+  %propose_first = view.load %drf_v[0] : view<4xi32> -> i32
+  %levels = view.load %drf_v[1] : view<4xi32> -> i32
+  %kind = view.load %drf_v[2] : view<4xi32> -> i32
+  %drafting = scalar.cmpi ne, %kind, %c0 : i32
+  %do_propose = scalar.cmpi ne, %proposes, %c0 : i32
+  %do_verify = scalar.cmpi ne, %verifies, %c0 : i32
+
+  // 1. DFly2 block-parallel draft proposal BEFORE Engram hashing so drafted tokens get exact Engram rows!
+  scf.if %do_propose {
+    %bits = scalar.constant 32 : i32
+    %below = scalar.subi %span_count, %c1 : i32
+    %leading = scalar.ctlzi %below : i32
+    %level = scalar.subi %bits, %leading : i32
+    %last = scalar.subi %levels, %c1 : i32
+    %chosen = scalar.minui %level, %last : i32
+    %pstage = scalar.addi %propose_first, %chosen : i32
+    %_prop = func.call @execute_5(%pstage, %metadata, %tokens, %origins, %state, %carry) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  }
+
+  // 2. Async file-backed Engram lookup for all (anchor + drafted) tokens into %residual.
+  %roots_at = index.constant 2688 : offset
+  %roots = buffer.view %control_state[%roots_at] : buffer -> view<2xi32>
+  %source = view.load %roots[0] : view<2xi32> -> i32
+  %ordinal = view.load %roots[1] : view<2xi32> -> i32
+  %requests_at = index.constant 2176 : offset
+  %sizes_at = index.constant 2696 : offset
+  %stages = buffer.view %control_state[%requests_at] : buffer -> view<128xi32>
+  %sizes = buffer.view %control_state[%sizes_at] : buffer -> view<128xi64>
+  %stage = view.load %stages[%sh_i] : view<128xi32> -> i32
+  %bytes = view.load %sizes[%sh_i] : view<128xi64> -> i64
+  %header = scalar.constant 64 : i64
+  %stride = scalar.addi %bytes, %header : i64
+  %b2 = scalar.addi %stride, %stride : i64
+  %b3 = scalar.addi %b2, %stride : i64
+
+  %root = func.call @request_buffer(%ordinal) : (i32) -> (ref<@HalBuffer>)
+  %requests = ref.borrow %root : ref<@HalBuffer> -> ptr<@HalBuffer>
+  %work = func.call @execute_5(%stage, %metadata, %tokens, %origins, %state, %requests) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  %produced = func.call @fence(%work) : (i64) -> (ref<@HalFence>)
+  %wait = ref.borrow %produced : ref<@HalFence> -> ptr<@HalFence>
+  %k0 = buffer.constant utf8("model.layers.1.engram_layer.multi_head_embedding.embedding.weight") : buffer
+  %k1 = buffer.constant utf8("model.layers.11.engram_layer.multi_head_embedding.embedding.weight") : buffer
+  %k2 = buffer.constant utf8("model.layers.21.engram_layer.multi_head_embedding.embedding.weight") : buffer
+  %k3 = buffer.constant utf8("model.layers.31.engram_layer.multi_head_embedding.embedding.weight") : buffer
+  func.call @stage_rows_quad(%source, %k0, %k1, %k2, %k3, %residual, %requests, %wait, %c0_i64, %stride, %b2, %b3, %bytes) : (i32, buffer, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalFence>, i64, i64, i64, i64, i64)
+  ref.release %produced : ref<@HalFence>
+  ref.release %root : ref<@HalBuffer>
+
+  // 3. Target forward pass (@llm_verify or @llm_advance)
+  %target = scf.if %do_verify -> (i64) {
+    %vst = view.load %ver_v[%sh_i] : view<128xi32> -> i32
+    %done_v = func.call @execute_7(%vst, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %sc64 = scalar.extui %span_count : i32 to i64
+    %w40 = scalar.constant 40 : i64
+    %len = scalar.muli %sc64, %w40 : i64
+    %_fb = func.call @feedback(%c1, %results, %c0_i64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    scf.yield %done_v : i64
+  } else {
+    %ast = view.load %adv_v[%sh_i] : view<128xi32> -> i32
+    %done_a = func.call @execute_6(%ast, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %sc64 = scalar.extui %span_count : i32 to i64
+    %w4 = scalar.constant 4 : i64
+    %len = scalar.muli %sc64, %w4 : i64
+    %_fb = func.call @feedback(%c0, %outputs, %c0_i64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    scf.yield %done_a : i64
+  }
+
+  // 4. DFly2 carry + 65536-token rolling history save (~4 us copy of last accepted hidden + tokens into %carry)
+  %done = scf.if %drafting -> (i64) {
+    %accepted = scf.if %do_verify -> (ptr<@HalBuffer>) {
+      scf.yield %committed : ptr<@HalBuffer>
+    } else {
+      scf.yield %metadata : ptr<@HalBuffer>
+    }
+    %wst = view.load %wrm_v[%sh_i] : view<128xi32> -> i32
+    %done_w = func.call @execute_5(%wst, %residual, %accepted, %carry, %origins, %tokens) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    scf.yield %done_w : i64
+  } else {
+    scf.yield %target : i64
+  }
+  func.return %done : i64
+}
+
+func.def public @step(%state: buffer, %initialize: i32, %source_position: i32, %input_count: i32, %residual: ptr<@HalBuffer>, %control: ptr<@HalBuffer>, %recurrent: ptr<@HalBuffer>, %attention: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %progress: ptr<@HalBuffer>) -> (i64, i32) {
+  %c0 = scalar.constant 0 : i32
+  %c0_i64 = scalar.constant 0 : i64
+  %next = scalar.addi %source_position, %input_count : i32
+  %err = global.load @unsupported_step : buffer
+  func.call @require(%c0, %err) : (i32, buffer)
+  func.return %c0_i64, %next : i64, i32
+}
+
+func.def public @chat_image_limits() -> (i64, i64, i64, i64, i64) {
+  %z = scalar.constant 0 : i64
+  func.return %z, %z, %z, %z, %z : i64, i64, i64, i64, i64
+}
+
+func.def public @capture_epoch(%state: buffer, %shape: i32, %count: i32, %plan: buffer) -> (buffer) {
+  %o0 = index.constant 0 : offset
+  %c0 = scalar.constant 0 : i32
+  %b = scalar.assume %count [range(%count, 1, 8192)] : i32
+  %s = index.cast %b : i32 to index
+  %st = index.constant 48 : offset
+  %len = index.scale %s, %st : index, offset -> offset
+  %buf = buffer.alloca<private> align(8) %len : buffer
+  buffer.fill %c0, %buf[%o0], %len : i32
+  func.return %buf : buffer
+}
