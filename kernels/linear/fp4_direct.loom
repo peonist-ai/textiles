@@ -1,0 +1,714 @@
+// Zero-LDS Zero-Trellis 4-bit Direct-FP16 Kernels: PermNF4 (1-LUT v_perm_b32) & BitForge-FP4 (0-LUT SWAR).
+//
+// Coupled weight packer: kernels/packers/fp4_direct.py (pack_permnf4, pack_bitforge_fp4).
+// Coupled input transform: kernels/norm_rope/wht64.loom (@transform.wht64_sign_f16).
+//
+// Unified 64B-coalesced tensor contract (4.125 bpw, 0 B LDS, instant quantization):
+//   - x:      [T, K] F16
+//   - codes:  [M/16, K/128, 16, 16] i32
+//   - scales: [M/16, K/128, 16] F16 (1 FP16 scale per 128 weights)
+//   - out:    [T, M] F32 (optionally rounded to BF16 boundary)
+//
+// Launch contracts (workgroup_size = (128, 1, 1), 0 B LDS, 0 workgroup barriers):
+//   - *_gemv:   workgroups = (ceil(M / 64), T, 1)      [M % 16 == 0, K % 128 == 0, T >= 1]
+//   - *_wmma16: workgroups = (ceil(M / 64), T / 16, 1) [M % 16 == 0, K % 128 == 0, T % 16 == 0]
+
+amdgpu.target<gfx11-generic> @k_fp4d_rdna3
+amdgpu.target<gfx12-generic> @k_fp4d_rdna4
+
+
+func.def inline @k_fp4d_permnf4_unpack8(%w: i32, %lut: vector<16xi8>) -> (vector<8xf16>) {
+  %c4 = scalar.constant 4 : i32
+  %wh = scalar.shrui %w, %c4 : i32
+  %v0 = vector.from_elements %w : vector<1xi32>
+  %v1 = vector.from_elements %wh : vector<1xi32>
+  %b0 = vector.bitcast %v0 : vector<1xi32> to vector<4xi8>
+  %b1 = vector.bitcast %v1 : vector<1xi32> to vector<4xi8>
+  %inter = vector.interleave<0> %b0, %b1 : vector<4xi8>, vector<4xi8> -> vector<8xi8>
+  %m15 = vector.splati 15 : vector<8xi8>
+  %z8 = vector.splati 0 : vector<8xi8>
+  %idx = vector.andi %inter, %m15 : vector<8xi8>
+  %hi = vector.table.lookup %lut[%idx] : vector<16xi8>, vector<8xi8> -> vector<8xi8>
+  %b16 = vector.interleave<0> %z8, %hi : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %f8 = vector.bitcast %b16 : vector<16xi8> to vector<8xf16>
+  func.return %f8 : vector<8xf16>
+}
+
+func.def inline @k_fp4d_bitforge_unpack8(%w: i32) -> (vector<8xf16>) {
+  %c4 = scalar.constant 4 : i32
+  %c8 = scalar.constant 8 : i32
+  %c12 = scalar.constant 12 : i32
+  %m_sgn = scalar.constant -2147450880 : i32
+  %m_mag = scalar.constant 117442304 : i32
+  %base = scalar.constant 939538432 : i32
+  %bias_c = scalar.constant 920401628 : i32
+  %w1 = scalar.shrui %w, %c4 : i32
+  %w2 = scalar.shrui %w, %c8 : i32
+  %w3 = scalar.shrui %w, %c12 : i32
+  %s0a = scalar.shli %w, %c12 : i32
+  %s0 = scalar.andi %s0a, %m_sgn : i32
+  %g0a = scalar.shli %w, %c8 : i32
+  %g0 = scalar.andi %g0a, %m_mag : i32
+  %r0a = scalar.ori %s0, %base : i32
+  %r0 = scalar.ori %r0a, %g0 : i32
+  %b0 = scalar.ori %s0, %bias_c : i32
+  %s1a = scalar.shli %w1, %c12 : i32
+  %s1 = scalar.andi %s1a, %m_sgn : i32
+  %g1a = scalar.shli %w1, %c8 : i32
+  %g1 = scalar.andi %g1a, %m_mag : i32
+  %r1a = scalar.ori %s1, %base : i32
+  %r1 = scalar.ori %r1a, %g1 : i32
+  %b1 = scalar.ori %s1, %bias_c : i32
+  %s2a = scalar.shli %w2, %c12 : i32
+  %s2 = scalar.andi %s2a, %m_sgn : i32
+  %g2a = scalar.shli %w2, %c8 : i32
+  %g2 = scalar.andi %g2a, %m_mag : i32
+  %r2a = scalar.ori %s2, %base : i32
+  %r2 = scalar.ori %r2a, %g2 : i32
+  %b2 = scalar.ori %s2, %bias_c : i32
+  %s3a = scalar.shli %w3, %c12 : i32
+  %s3 = scalar.andi %s3a, %m_sgn : i32
+  %g3a = scalar.shli %w3, %c8 : i32
+  %g3 = scalar.andi %g3a, %m_mag : i32
+  %r3a = scalar.ori %s3, %base : i32
+  %r3 = scalar.ori %r3a, %g3 : i32
+  %b3 = scalar.ori %s3, %bias_c : i32
+  %rv = vector.from_elements %r0, %r1, %r2, %r3 : vector<4xi32>
+  %bv = vector.from_elements %b0, %b1, %b2, %b3 : vector<4xi32>
+  %rf = vector.bitcast %rv : vector<4xi32> to vector<8xf16>
+  %bf = vector.bitcast %bv : vector<4xi32> to vector<8xf16>
+  %f8 = vector.subf %rf, %bf : vector<8xf16>
+  func.return %f8 : vector<8xf16>
+}
+
+
+template.decl @linear.permnf4_gemv(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+
+template.def<@linear.permnf4_gemv> device requires [#target.subgroup.size<32>] @k_k_fp4d_permnf4_gemv(%M_arg: index, %K_arg: index, %T_arg: index, %round_bf16: i1, %x_a: buffer, %codes_a: buffer, %scales_a: buffer, %out_a: buffer) {
+  %x, %codes, %scales, %out = buffer.assume.noalias %x_a, %codes_a, %scales_a, %out_a : buffer, buffer, buffer, buffer
+  %M = index.assume %M_arg [range(%M_arg, 16, 131072), multiple_of(%M_arg, 16)] : index
+  %K = index.assume %K_arg [range(%K_arg, 128, 32768), multiple_of(%K_arg, 128)] : index
+  %T = index.assume %T_arg [range(%T_arg, 1, 8192)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c0_idx = index.constant 0 : index
+  %c1_idx = index.constant 1 : index
+  %c2_idx = index.constant 2 : index
+  %c3_idx = index.constant 3 : index
+  %c4_idx = index.constant 4 : index
+  %c5_idx = index.constant 5 : index
+  %c6_idx = index.constant 6 : index
+  %c7_idx = index.constant 7 : index
+  %wg = kernel.workgroup.id<x> : index
+  %tok = kernel.workgroup.id<y> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %tb = index.assume %tok [lt(%tok, %T)] : index
+  %wave = index.div %tid, %c32 : index
+  %lane = index.rem %tid, %c32 : index
+  %r16 = index.rem %lane, %c16 : index
+  %hi = index.div %lane, %c16 : index
+  %m16 = index.div %M, %c16 : index
+  %k128 = index.div %K, %c128 : index
+
+  %nf4_lut_0 = scalar.constant -1111572287 : i32
+  %nf4_lut_1 = scalar.constant -1330202180 : i32
+  %nf4_lut_2 = scalar.constant 1010382384 : i32
+  %nf4_lut_3 = scalar.constant 1094729277 : i32
+  %nf4_lut_v4 = vector.from_elements %nf4_lut_0, %nf4_lut_1, %nf4_lut_2, %nf4_lut_3 : vector<4xi32>
+  %nf4_lut = vector.bitcast %nf4_lut_v4 : vector<4xi32> to vector<16xi8>
+  %tile_raw = index.madd %wg, %c4, %wave : index
+  %in_tile = index.cmp ult, %tile_raw, %m16 : index
+  scf.if %in_tile {
+    %tile_m = index.assume %tile_raw [lt(%tile_raw, %m16)] : index
+    %xv = buffer.view %x[%o0] : buffer -> view<[%T]x[%k128]x8x16xf16>
+    %wv = buffer.view %codes[%o0] : buffer -> view<[%m16]x[%k128]x16x16xi32>
+    %sv = buffer.view %scales[%o0] : buffer -> view<[%m16]x[%k128]x16xf16>
+    %f0 = scalar.constant 0.0 : f32
+    %acc_p = scf.for %kb_r = [%hi to %k128 step %c2](%acc = %f0 : f32) -> (f32) {
+      %kb = index.assume %kb_r [lt(%kb_r, %k128)] : index
+      %sc_raw = view.load %sv[%tile_m, %kb, %r16] : view<[%m16]x[%k128]x16xf16> -> f16
+      %sc_f = scalar.extf %sc_raw : f16 to f32
+      %p16_z = vector.splatf 0.0 : vector<16xf16>
+      %widx_0 = index.constant 0 : index
+      %widx_1 = index.constant 1 : index
+      %cw_0 = view.load %wv[%tile_m, %kb, %widx_0, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_1 = view.load %wv[%tile_m, %kb, %widx_1, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_0 = func.call @k_fp4d_permnf4_unpack8(%cw_0, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_1 = func.call @k_fp4d_permnf4_unpack8(%cw_1, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_0 = vector.concat<0> %v8_0, %v8_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_0 = vector.load %xv[%tb, %kb, %c0_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_0 = vector.fmaf %w16_0, %x16_0, %p16_z : vector<16xf16>
+      %widx_2 = index.constant 2 : index
+      %widx_3 = index.constant 3 : index
+      %cw_2 = view.load %wv[%tile_m, %kb, %widx_2, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_3 = view.load %wv[%tile_m, %kb, %widx_3, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_2 = func.call @k_fp4d_permnf4_unpack8(%cw_2, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_3 = func.call @k_fp4d_permnf4_unpack8(%cw_3, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_1 = vector.concat<0> %v8_2, %v8_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_1 = vector.load %xv[%tb, %kb, %c1_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_1 = vector.fmaf %w16_1, %x16_1, %p16_0 : vector<16xf16>
+      %widx_4 = index.constant 4 : index
+      %widx_5 = index.constant 5 : index
+      %cw_4 = view.load %wv[%tile_m, %kb, %widx_4, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_5 = view.load %wv[%tile_m, %kb, %widx_5, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_4 = func.call @k_fp4d_permnf4_unpack8(%cw_4, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_5 = func.call @k_fp4d_permnf4_unpack8(%cw_5, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_2 = vector.concat<0> %v8_4, %v8_5 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_2 = vector.load %xv[%tb, %kb, %c2_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_2 = vector.fmaf %w16_2, %x16_2, %p16_1 : vector<16xf16>
+      %widx_6 = index.constant 6 : index
+      %widx_7 = index.constant 7 : index
+      %cw_6 = view.load %wv[%tile_m, %kb, %widx_6, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_7 = view.load %wv[%tile_m, %kb, %widx_7, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_6 = func.call @k_fp4d_permnf4_unpack8(%cw_6, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_7 = func.call @k_fp4d_permnf4_unpack8(%cw_7, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_3 = vector.concat<0> %v8_6, %v8_7 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_3 = vector.load %xv[%tb, %kb, %c3_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_3 = vector.fmaf %w16_3, %x16_3, %p16_2 : vector<16xf16>
+      %widx_8 = index.constant 8 : index
+      %widx_9 = index.constant 9 : index
+      %cw_8 = view.load %wv[%tile_m, %kb, %widx_8, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_9 = view.load %wv[%tile_m, %kb, %widx_9, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_8 = func.call @k_fp4d_permnf4_unpack8(%cw_8, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_9 = func.call @k_fp4d_permnf4_unpack8(%cw_9, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_4 = vector.concat<0> %v8_8, %v8_9 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_4 = vector.load %xv[%tb, %kb, %c4_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_4 = vector.fmaf %w16_4, %x16_4, %p16_3 : vector<16xf16>
+      %widx_10 = index.constant 10 : index
+      %widx_11 = index.constant 11 : index
+      %cw_10 = view.load %wv[%tile_m, %kb, %widx_10, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_11 = view.load %wv[%tile_m, %kb, %widx_11, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_10 = func.call @k_fp4d_permnf4_unpack8(%cw_10, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_11 = func.call @k_fp4d_permnf4_unpack8(%cw_11, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_5 = vector.concat<0> %v8_10, %v8_11 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_5 = vector.load %xv[%tb, %kb, %c5_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_5 = vector.fmaf %w16_5, %x16_5, %p16_4 : vector<16xf16>
+      %widx_12 = index.constant 12 : index
+      %widx_13 = index.constant 13 : index
+      %cw_12 = view.load %wv[%tile_m, %kb, %widx_12, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_13 = view.load %wv[%tile_m, %kb, %widx_13, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_12 = func.call @k_fp4d_permnf4_unpack8(%cw_12, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_13 = func.call @k_fp4d_permnf4_unpack8(%cw_13, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_6 = vector.concat<0> %v8_12, %v8_13 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_6 = vector.load %xv[%tb, %kb, %c6_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_6 = vector.fmaf %w16_6, %x16_6, %p16_5 : vector<16xf16>
+      %widx_14 = index.constant 14 : index
+      %widx_15 = index.constant 15 : index
+      %cw_14 = view.load %wv[%tile_m, %kb, %widx_14, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_15 = view.load %wv[%tile_m, %kb, %widx_15, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_14 = func.call @k_fp4d_permnf4_unpack8(%cw_14, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_15 = func.call @k_fp4d_permnf4_unpack8(%cw_15, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_7 = vector.concat<0> %v8_14, %v8_15 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_7 = vector.load %xv[%tb, %kb, %c7_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_7 = vector.fmaf %w16_7, %x16_7, %p16_6 : vector<16xf16>
+      %p16_f32 = vector.extf %p16_7 : vector<16xf16> to vector<16xf32>
+      %blk_sum = vector.reduce<addf> %p16_f32, %f0 : vector<16xf32>, f32
+      %na = scalar.fmaf %blk_sum, %sc_f, %acc : f32
+      scf.yield %na : f32
+    }
+    %s16 = scalar.constant 16 : i32
+    %sw32 = scalar.constant 32 : i32
+    %peer, %_v = kernel.subgroup.shuffle<xor> %acc_p, %s16, %sw32 : f32, i32, i32
+    %tot = scalar.addf %acc_p, %peer : f32
+    %is_lo = index.cmp eq, %hi, %c0 : index
+    scf.if %is_lo {
+      %row_r = index.madd %tile_m, %c16, %r16 : index
+      %row = index.assume %row_r [lt(%row_r, %M)] : index
+      %b16 = scalar.fptrunc %tot : f32 to bf16
+      %bf = scalar.extf %b16 : bf16 to f32
+      %val = scf.select %round_bf16, %bf, %tot : f32
+      %ov = buffer.view %out[%o0] : buffer -> view<[%T]x[%M]xf32>
+      view.store %val, %ov[%tb, %row] : f32, view<[%T]x[%M]xf32>
+    }
+  }
+  template.return
+}
+
+template.decl @linear.permnf4_wmma16(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+template.decl @linear.permnf4_wmma16.body(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+
+template.def<@linear.permnf4_wmma16.body> device requires [#target.subgroup.size<32>] @k_k_fp4d_permnf4_wmma16_body(%M_arg: index, %K_arg: index, %T_arg: index, %round_bf16: i1, %x_a: buffer, %codes_a: buffer, %scales_a: buffer, %out_a: buffer) {
+  %x, %codes, %scales, %out = buffer.assume.noalias %x_a, %codes_a, %scales_a, %out_a : buffer, buffer, buffer, buffer
+  %M = index.assume %M_arg [range(%M_arg, 16, 131072), multiple_of(%M_arg, 16)] : index
+  %K = index.assume %K_arg [range(%K_arg, 128, 32768), multiple_of(%K_arg, 128)] : index
+  %T = index.assume %T_arg [range(%T_arg, 16, 8192), multiple_of(%T_arg, 16)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c0_idx = index.constant 0 : index
+  %c1_idx = index.constant 1 : index
+  %c2_idx = index.constant 2 : index
+  %c3_idx = index.constant 3 : index
+  %c4_idx = index.constant 4 : index
+  %c5_idx = index.constant 5 : index
+  %c6_idx = index.constant 6 : index
+  %c7_idx = index.constant 7 : index
+  %wg = kernel.workgroup.id<x> : index
+  %t_tile_r = kernel.workgroup.id<y> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %wave = index.div %tid, %c32 : index
+  %lane = index.rem %tid, %c32 : index
+  %r16 = index.rem %lane, %c16 : index
+  %m16 = index.div %M, %c16 : index
+  %t16 = index.div %T, %c16 : index
+  %k128 = index.div %K, %c128 : index
+  %t_tile = index.assume %t_tile_r [lt(%t_tile_r, %t16)] : index
+  %t_base = index.mul %t_tile, %c16 : index
+  %t_row_r = index.add %t_base, %r16 : index
+  %t_row = index.assume %t_row_r [lt(%t_row_r, %T)] : index
+
+  %nf4_lut_0 = scalar.constant -1111572287 : i32
+  %nf4_lut_1 = scalar.constant -1330202180 : i32
+  %nf4_lut_2 = scalar.constant 1010382384 : i32
+  %nf4_lut_3 = scalar.constant 1094729277 : i32
+  %nf4_lut_v4 = vector.from_elements %nf4_lut_0, %nf4_lut_1, %nf4_lut_2, %nf4_lut_3 : vector<4xi32>
+  %nf4_lut = vector.bitcast %nf4_lut_v4 : vector<4xi32> to vector<16xi8>
+  %tile_raw = index.madd %wg, %c4, %wave : index
+  %in_tile = index.cmp ult, %tile_raw, %m16 : index
+  scf.if %in_tile {
+    %tile_m = index.assume %tile_raw [lt(%tile_raw, %m16)] : index
+    %xv = buffer.view %x[%o0] : buffer -> view<[%T]x[%k128]x8x16xf16>
+    %wv = buffer.view %codes[%o0] : buffer -> view<[%m16]x[%k128]x16x16xi32>
+    %sv = buffer.view %scales[%o0] : buffer -> view<[%m16]x[%k128]x16xf16>
+    %z8_seed = vector.splatf 0.0 : vector<8xf32>
+    %acc_init = vector.fragment<init> %z8_seed shape [%c16, %c16] : vector<8xf32>
+    %acc_f = scf.for %kb_r = [%c0 to %k128 step %c1](%acc = %acc_init : vector<8xf32>) -> (vector<8xf32>) {
+      %kb = index.assume %kb_r [lt(%kb_r, %k128)] : index
+      %sc_raw = view.load %sv[%tile_m, %kb, %r16] : view<[%m16]x[%k128]x16xf16> -> f16
+      %sc_f = scalar.extf %sc_raw : f16 to f32
+      %blk_z = vector.fragment<init> %z8_seed shape [%c16, %c16] : vector<8xf32>
+      %widx_0 = index.constant 0 : index
+      %widx_1 = index.constant 1 : index
+      %cw_0 = view.load %wv[%tile_m, %kb, %widx_0, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_1 = view.load %wv[%tile_m, %kb, %widx_1, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_0 = func.call @k_fp4d_permnf4_unpack8(%cw_0, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_1 = func.call @k_fp4d_permnf4_unpack8(%cw_1, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_0 = vector.concat<0> %v8_0, %v8_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_0 = vector.load %xv[%t_row, %kb, %c0_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_0 = vector.fragment<lhs> %xa_0 shape [%c16, %c16] : vector<16xf16>
+      %bf_0 = vector.fragment<rhs> %w16_0 shape [%c16, %c16] : vector<16xf16>
+      %ma_0 = vector.mma %af_0, %bf_0, %blk_z : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_2 = index.constant 2 : index
+      %widx_3 = index.constant 3 : index
+      %cw_2 = view.load %wv[%tile_m, %kb, %widx_2, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_3 = view.load %wv[%tile_m, %kb, %widx_3, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_2 = func.call @k_fp4d_permnf4_unpack8(%cw_2, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_3 = func.call @k_fp4d_permnf4_unpack8(%cw_3, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_1 = vector.concat<0> %v8_2, %v8_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_1 = vector.load %xv[%t_row, %kb, %c1_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_1 = vector.fragment<lhs> %xa_1 shape [%c16, %c16] : vector<16xf16>
+      %bf_1 = vector.fragment<rhs> %w16_1 shape [%c16, %c16] : vector<16xf16>
+      %ma_1 = vector.mma %af_1, %bf_1, %ma_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_4 = index.constant 4 : index
+      %widx_5 = index.constant 5 : index
+      %cw_4 = view.load %wv[%tile_m, %kb, %widx_4, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_5 = view.load %wv[%tile_m, %kb, %widx_5, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_4 = func.call @k_fp4d_permnf4_unpack8(%cw_4, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_5 = func.call @k_fp4d_permnf4_unpack8(%cw_5, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_2 = vector.concat<0> %v8_4, %v8_5 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_2 = vector.load %xv[%t_row, %kb, %c2_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_2 = vector.fragment<lhs> %xa_2 shape [%c16, %c16] : vector<16xf16>
+      %bf_2 = vector.fragment<rhs> %w16_2 shape [%c16, %c16] : vector<16xf16>
+      %ma_2 = vector.mma %af_2, %bf_2, %ma_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_6 = index.constant 6 : index
+      %widx_7 = index.constant 7 : index
+      %cw_6 = view.load %wv[%tile_m, %kb, %widx_6, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_7 = view.load %wv[%tile_m, %kb, %widx_7, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_6 = func.call @k_fp4d_permnf4_unpack8(%cw_6, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_7 = func.call @k_fp4d_permnf4_unpack8(%cw_7, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_3 = vector.concat<0> %v8_6, %v8_7 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_3 = vector.load %xv[%t_row, %kb, %c3_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_3 = vector.fragment<lhs> %xa_3 shape [%c16, %c16] : vector<16xf16>
+      %bf_3 = vector.fragment<rhs> %w16_3 shape [%c16, %c16] : vector<16xf16>
+      %ma_3 = vector.mma %af_3, %bf_3, %ma_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_8 = index.constant 8 : index
+      %widx_9 = index.constant 9 : index
+      %cw_8 = view.load %wv[%tile_m, %kb, %widx_8, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_9 = view.load %wv[%tile_m, %kb, %widx_9, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_8 = func.call @k_fp4d_permnf4_unpack8(%cw_8, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_9 = func.call @k_fp4d_permnf4_unpack8(%cw_9, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_4 = vector.concat<0> %v8_8, %v8_9 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_4 = vector.load %xv[%t_row, %kb, %c4_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_4 = vector.fragment<lhs> %xa_4 shape [%c16, %c16] : vector<16xf16>
+      %bf_4 = vector.fragment<rhs> %w16_4 shape [%c16, %c16] : vector<16xf16>
+      %ma_4 = vector.mma %af_4, %bf_4, %ma_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_10 = index.constant 10 : index
+      %widx_11 = index.constant 11 : index
+      %cw_10 = view.load %wv[%tile_m, %kb, %widx_10, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_11 = view.load %wv[%tile_m, %kb, %widx_11, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_10 = func.call @k_fp4d_permnf4_unpack8(%cw_10, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_11 = func.call @k_fp4d_permnf4_unpack8(%cw_11, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_5 = vector.concat<0> %v8_10, %v8_11 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_5 = vector.load %xv[%t_row, %kb, %c5_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_5 = vector.fragment<lhs> %xa_5 shape [%c16, %c16] : vector<16xf16>
+      %bf_5 = vector.fragment<rhs> %w16_5 shape [%c16, %c16] : vector<16xf16>
+      %ma_5 = vector.mma %af_5, %bf_5, %ma_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_12 = index.constant 12 : index
+      %widx_13 = index.constant 13 : index
+      %cw_12 = view.load %wv[%tile_m, %kb, %widx_12, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_13 = view.load %wv[%tile_m, %kb, %widx_13, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_12 = func.call @k_fp4d_permnf4_unpack8(%cw_12, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_13 = func.call @k_fp4d_permnf4_unpack8(%cw_13, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_6 = vector.concat<0> %v8_12, %v8_13 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_6 = vector.load %xv[%t_row, %kb, %c6_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_6 = vector.fragment<lhs> %xa_6 shape [%c16, %c16] : vector<16xf16>
+      %bf_6 = vector.fragment<rhs> %w16_6 shape [%c16, %c16] : vector<16xf16>
+      %ma_6 = vector.mma %af_6, %bf_6, %ma_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_14 = index.constant 14 : index
+      %widx_15 = index.constant 15 : index
+      %cw_14 = view.load %wv[%tile_m, %kb, %widx_14, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_15 = view.load %wv[%tile_m, %kb, %widx_15, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_14 = func.call @k_fp4d_permnf4_unpack8(%cw_14, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %v8_15 = func.call @k_fp4d_permnf4_unpack8(%cw_15, %nf4_lut) : (i32, vector<16xi8>) -> (vector<8xf16>)
+      %w16_7 = vector.concat<0> %v8_14, %v8_15 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_7 = vector.load %xv[%t_row, %kb, %c7_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_7 = vector.fragment<lhs> %xa_7 shape [%c16, %c16] : vector<16xf16>
+      %bf_7 = vector.fragment<rhs> %w16_7 shape [%c16, %c16] : vector<16xf16>
+      %ma_7 = vector.mma %af_7, %bf_7, %ma_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %sc_v8 = vector.splat %sc_f : vector<8xf32>
+      %na = vector.fmaf %ma_7, %sc_v8, %acc : vector<8xf32>
+      scf.yield %na : vector<8xf32>
+    }
+    %r_bf = vector.fptrunc %acc_f : vector<8xf32> to vector<8xbf16>
+    %r_f32 = vector.extf %r_bf : vector<8xbf16> to vector<8xf32>
+    %out_v = scf.select %round_bf16, %r_f32, %acc_f : vector<8xf32>
+    %frag = vector.fragment<result> %out_v shape [%c16, %c16] : vector<8xf32>
+    %n_base = index.mul %tile_m, %c16 : index
+    %ov = buffer.view %out[%o0] : buffer -> view<[%T]x[%M]xf32>
+    vector.fragment.store<result> %frag, %ov[%t_base, %n_base] shape [%c16, %c16] : vector<8xf32>, view<[%T]x[%M]xf32>
+  }
+  template.return
+}
+
+template.def<@linear.permnf4_wmma16> target(@k_fp4d_rdna3) requires [#target.subgroup.size<32>] @k_k_fp4d_permnf4_wmma16_rdna3(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer) {
+  template.apply<@linear.permnf4_wmma16.body>(%M, %K, %T, %round_bf16, %x, %codes, %scales, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@linear.permnf4_wmma16> target(@k_fp4d_rdna4) requires [#target.subgroup.size<32>] @k_k_fp4d_permnf4_wmma16_rdna4(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer) {
+  template.apply<@linear.permnf4_wmma16.body>(%M, %K, %T, %round_bf16, %x, %codes, %scales, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+
+
+template.decl @linear.bitforge_fp4_gemv(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+
+template.def<@linear.bitforge_fp4_gemv> device requires [#target.subgroup.size<32>] @k_k_fp4d_bitforge_fp4_gemv(%M_arg: index, %K_arg: index, %T_arg: index, %round_bf16: i1, %x_a: buffer, %codes_a: buffer, %scales_a: buffer, %out_a: buffer) {
+  %x, %codes, %scales, %out = buffer.assume.noalias %x_a, %codes_a, %scales_a, %out_a : buffer, buffer, buffer, buffer
+  %M = index.assume %M_arg [range(%M_arg, 16, 131072), multiple_of(%M_arg, 16)] : index
+  %K = index.assume %K_arg [range(%K_arg, 128, 32768), multiple_of(%K_arg, 128)] : index
+  %T = index.assume %T_arg [range(%T_arg, 1, 8192)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c0_idx = index.constant 0 : index
+  %c1_idx = index.constant 1 : index
+  %c2_idx = index.constant 2 : index
+  %c3_idx = index.constant 3 : index
+  %c4_idx = index.constant 4 : index
+  %c5_idx = index.constant 5 : index
+  %c6_idx = index.constant 6 : index
+  %c7_idx = index.constant 7 : index
+  %wg = kernel.workgroup.id<x> : index
+  %tok = kernel.workgroup.id<y> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %tb = index.assume %tok [lt(%tok, %T)] : index
+  %wave = index.div %tid, %c32 : index
+  %lane = index.rem %tid, %c32 : index
+  %r16 = index.rem %lane, %c16 : index
+  %hi = index.div %lane, %c16 : index
+  %m16 = index.div %M, %c16 : index
+  %k128 = index.div %K, %c128 : index
+
+
+  %tile_raw = index.madd %wg, %c4, %wave : index
+  %in_tile = index.cmp ult, %tile_raw, %m16 : index
+  scf.if %in_tile {
+    %tile_m = index.assume %tile_raw [lt(%tile_raw, %m16)] : index
+    %xv = buffer.view %x[%o0] : buffer -> view<[%T]x[%k128]x8x16xf16>
+    %wv = buffer.view %codes[%o0] : buffer -> view<[%m16]x[%k128]x16x16xi32>
+    %sv = buffer.view %scales[%o0] : buffer -> view<[%m16]x[%k128]x16xf16>
+    %f0 = scalar.constant 0.0 : f32
+    %acc_p = scf.for %kb_r = [%hi to %k128 step %c2](%acc = %f0 : f32) -> (f32) {
+      %kb = index.assume %kb_r [lt(%kb_r, %k128)] : index
+      %sc_raw = view.load %sv[%tile_m, %kb, %r16] : view<[%m16]x[%k128]x16xf16> -> f16
+      %sc_f = scalar.extf %sc_raw : f16 to f32
+      %p16_z = vector.splatf 0.0 : vector<16xf16>
+      %widx_0 = index.constant 0 : index
+      %widx_1 = index.constant 1 : index
+      %cw_0 = view.load %wv[%tile_m, %kb, %widx_0, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_1 = view.load %wv[%tile_m, %kb, %widx_1, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_0 = func.call @k_fp4d_bitforge_unpack8(%cw_0) : (i32) -> (vector<8xf16>)
+      %v8_1 = func.call @k_fp4d_bitforge_unpack8(%cw_1) : (i32) -> (vector<8xf16>)
+      %w16_0 = vector.concat<0> %v8_0, %v8_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_0 = vector.load %xv[%tb, %kb, %c0_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_0 = vector.fmaf %w16_0, %x16_0, %p16_z : vector<16xf16>
+      %widx_2 = index.constant 2 : index
+      %widx_3 = index.constant 3 : index
+      %cw_2 = view.load %wv[%tile_m, %kb, %widx_2, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_3 = view.load %wv[%tile_m, %kb, %widx_3, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_2 = func.call @k_fp4d_bitforge_unpack8(%cw_2) : (i32) -> (vector<8xf16>)
+      %v8_3 = func.call @k_fp4d_bitforge_unpack8(%cw_3) : (i32) -> (vector<8xf16>)
+      %w16_1 = vector.concat<0> %v8_2, %v8_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_1 = vector.load %xv[%tb, %kb, %c1_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_1 = vector.fmaf %w16_1, %x16_1, %p16_0 : vector<16xf16>
+      %widx_4 = index.constant 4 : index
+      %widx_5 = index.constant 5 : index
+      %cw_4 = view.load %wv[%tile_m, %kb, %widx_4, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_5 = view.load %wv[%tile_m, %kb, %widx_5, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_4 = func.call @k_fp4d_bitforge_unpack8(%cw_4) : (i32) -> (vector<8xf16>)
+      %v8_5 = func.call @k_fp4d_bitforge_unpack8(%cw_5) : (i32) -> (vector<8xf16>)
+      %w16_2 = vector.concat<0> %v8_4, %v8_5 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_2 = vector.load %xv[%tb, %kb, %c2_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_2 = vector.fmaf %w16_2, %x16_2, %p16_1 : vector<16xf16>
+      %widx_6 = index.constant 6 : index
+      %widx_7 = index.constant 7 : index
+      %cw_6 = view.load %wv[%tile_m, %kb, %widx_6, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_7 = view.load %wv[%tile_m, %kb, %widx_7, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_6 = func.call @k_fp4d_bitforge_unpack8(%cw_6) : (i32) -> (vector<8xf16>)
+      %v8_7 = func.call @k_fp4d_bitforge_unpack8(%cw_7) : (i32) -> (vector<8xf16>)
+      %w16_3 = vector.concat<0> %v8_6, %v8_7 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_3 = vector.load %xv[%tb, %kb, %c3_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_3 = vector.fmaf %w16_3, %x16_3, %p16_2 : vector<16xf16>
+      %widx_8 = index.constant 8 : index
+      %widx_9 = index.constant 9 : index
+      %cw_8 = view.load %wv[%tile_m, %kb, %widx_8, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_9 = view.load %wv[%tile_m, %kb, %widx_9, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_8 = func.call @k_fp4d_bitforge_unpack8(%cw_8) : (i32) -> (vector<8xf16>)
+      %v8_9 = func.call @k_fp4d_bitforge_unpack8(%cw_9) : (i32) -> (vector<8xf16>)
+      %w16_4 = vector.concat<0> %v8_8, %v8_9 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_4 = vector.load %xv[%tb, %kb, %c4_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_4 = vector.fmaf %w16_4, %x16_4, %p16_3 : vector<16xf16>
+      %widx_10 = index.constant 10 : index
+      %widx_11 = index.constant 11 : index
+      %cw_10 = view.load %wv[%tile_m, %kb, %widx_10, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_11 = view.load %wv[%tile_m, %kb, %widx_11, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_10 = func.call @k_fp4d_bitforge_unpack8(%cw_10) : (i32) -> (vector<8xf16>)
+      %v8_11 = func.call @k_fp4d_bitforge_unpack8(%cw_11) : (i32) -> (vector<8xf16>)
+      %w16_5 = vector.concat<0> %v8_10, %v8_11 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_5 = vector.load %xv[%tb, %kb, %c5_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_5 = vector.fmaf %w16_5, %x16_5, %p16_4 : vector<16xf16>
+      %widx_12 = index.constant 12 : index
+      %widx_13 = index.constant 13 : index
+      %cw_12 = view.load %wv[%tile_m, %kb, %widx_12, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_13 = view.load %wv[%tile_m, %kb, %widx_13, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_12 = func.call @k_fp4d_bitforge_unpack8(%cw_12) : (i32) -> (vector<8xf16>)
+      %v8_13 = func.call @k_fp4d_bitforge_unpack8(%cw_13) : (i32) -> (vector<8xf16>)
+      %w16_6 = vector.concat<0> %v8_12, %v8_13 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_6 = vector.load %xv[%tb, %kb, %c6_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_6 = vector.fmaf %w16_6, %x16_6, %p16_5 : vector<16xf16>
+      %widx_14 = index.constant 14 : index
+      %widx_15 = index.constant 15 : index
+      %cw_14 = view.load %wv[%tile_m, %kb, %widx_14, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_15 = view.load %wv[%tile_m, %kb, %widx_15, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_14 = func.call @k_fp4d_bitforge_unpack8(%cw_14) : (i32) -> (vector<8xf16>)
+      %v8_15 = func.call @k_fp4d_bitforge_unpack8(%cw_15) : (i32) -> (vector<8xf16>)
+      %w16_7 = vector.concat<0> %v8_14, %v8_15 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %x16_7 = vector.load %xv[%tb, %kb, %c7_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %p16_7 = vector.fmaf %w16_7, %x16_7, %p16_6 : vector<16xf16>
+      %p16_f32 = vector.extf %p16_7 : vector<16xf16> to vector<16xf32>
+      %blk_sum = vector.reduce<addf> %p16_f32, %f0 : vector<16xf32>, f32
+      %na = scalar.fmaf %blk_sum, %sc_f, %acc : f32
+      scf.yield %na : f32
+    }
+    %s16 = scalar.constant 16 : i32
+    %sw32 = scalar.constant 32 : i32
+    %peer, %_v = kernel.subgroup.shuffle<xor> %acc_p, %s16, %sw32 : f32, i32, i32
+    %tot = scalar.addf %acc_p, %peer : f32
+    %is_lo = index.cmp eq, %hi, %c0 : index
+    scf.if %is_lo {
+      %row_r = index.madd %tile_m, %c16, %r16 : index
+      %row = index.assume %row_r [lt(%row_r, %M)] : index
+      %b16 = scalar.fptrunc %tot : f32 to bf16
+      %bf = scalar.extf %b16 : bf16 to f32
+      %val = scf.select %round_bf16, %bf, %tot : f32
+      %ov = buffer.view %out[%o0] : buffer -> view<[%T]x[%M]xf32>
+      view.store %val, %ov[%tb, %row] : f32, view<[%T]x[%M]xf32>
+    }
+  }
+  template.return
+}
+
+template.decl @linear.bitforge_fp4_wmma16(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+template.decl @linear.bitforge_fp4_wmma16.body(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)
+
+template.def<@linear.bitforge_fp4_wmma16.body> device requires [#target.subgroup.size<32>] @k_k_fp4d_bitforge_fp4_wmma16_body(%M_arg: index, %K_arg: index, %T_arg: index, %round_bf16: i1, %x_a: buffer, %codes_a: buffer, %scales_a: buffer, %out_a: buffer) {
+  %x, %codes, %scales, %out = buffer.assume.noalias %x_a, %codes_a, %scales_a, %out_a : buffer, buffer, buffer, buffer
+  %M = index.assume %M_arg [range(%M_arg, 16, 131072), multiple_of(%M_arg, 16)] : index
+  %K = index.assume %K_arg [range(%K_arg, 128, 32768), multiple_of(%K_arg, 128)] : index
+  %T = index.assume %T_arg [range(%T_arg, 16, 8192), multiple_of(%T_arg, 16)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c0_idx = index.constant 0 : index
+  %c1_idx = index.constant 1 : index
+  %c2_idx = index.constant 2 : index
+  %c3_idx = index.constant 3 : index
+  %c4_idx = index.constant 4 : index
+  %c5_idx = index.constant 5 : index
+  %c6_idx = index.constant 6 : index
+  %c7_idx = index.constant 7 : index
+  %wg = kernel.workgroup.id<x> : index
+  %t_tile_r = kernel.workgroup.id<y> : index
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %wave = index.div %tid, %c32 : index
+  %lane = index.rem %tid, %c32 : index
+  %r16 = index.rem %lane, %c16 : index
+  %m16 = index.div %M, %c16 : index
+  %t16 = index.div %T, %c16 : index
+  %k128 = index.div %K, %c128 : index
+  %t_tile = index.assume %t_tile_r [lt(%t_tile_r, %t16)] : index
+  %t_base = index.mul %t_tile, %c16 : index
+  %t_row_r = index.add %t_base, %r16 : index
+  %t_row = index.assume %t_row_r [lt(%t_row_r, %T)] : index
+
+
+  %tile_raw = index.madd %wg, %c4, %wave : index
+  %in_tile = index.cmp ult, %tile_raw, %m16 : index
+  scf.if %in_tile {
+    %tile_m = index.assume %tile_raw [lt(%tile_raw, %m16)] : index
+    %xv = buffer.view %x[%o0] : buffer -> view<[%T]x[%k128]x8x16xf16>
+    %wv = buffer.view %codes[%o0] : buffer -> view<[%m16]x[%k128]x16x16xi32>
+    %sv = buffer.view %scales[%o0] : buffer -> view<[%m16]x[%k128]x16xf16>
+    %z8_seed = vector.splatf 0.0 : vector<8xf32>
+    %acc_init = vector.fragment<init> %z8_seed shape [%c16, %c16] : vector<8xf32>
+    %acc_f = scf.for %kb_r = [%c0 to %k128 step %c1](%acc = %acc_init : vector<8xf32>) -> (vector<8xf32>) {
+      %kb = index.assume %kb_r [lt(%kb_r, %k128)] : index
+      %sc_raw = view.load %sv[%tile_m, %kb, %r16] : view<[%m16]x[%k128]x16xf16> -> f16
+      %sc_f = scalar.extf %sc_raw : f16 to f32
+      %blk_z = vector.fragment<init> %z8_seed shape [%c16, %c16] : vector<8xf32>
+      %widx_0 = index.constant 0 : index
+      %widx_1 = index.constant 1 : index
+      %cw_0 = view.load %wv[%tile_m, %kb, %widx_0, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_1 = view.load %wv[%tile_m, %kb, %widx_1, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_0 = func.call @k_fp4d_bitforge_unpack8(%cw_0) : (i32) -> (vector<8xf16>)
+      %v8_1 = func.call @k_fp4d_bitforge_unpack8(%cw_1) : (i32) -> (vector<8xf16>)
+      %w16_0 = vector.concat<0> %v8_0, %v8_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_0 = vector.load %xv[%t_row, %kb, %c0_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_0 = vector.fragment<lhs> %xa_0 shape [%c16, %c16] : vector<16xf16>
+      %bf_0 = vector.fragment<rhs> %w16_0 shape [%c16, %c16] : vector<16xf16>
+      %ma_0 = vector.mma %af_0, %bf_0, %blk_z : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_2 = index.constant 2 : index
+      %widx_3 = index.constant 3 : index
+      %cw_2 = view.load %wv[%tile_m, %kb, %widx_2, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_3 = view.load %wv[%tile_m, %kb, %widx_3, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_2 = func.call @k_fp4d_bitforge_unpack8(%cw_2) : (i32) -> (vector<8xf16>)
+      %v8_3 = func.call @k_fp4d_bitforge_unpack8(%cw_3) : (i32) -> (vector<8xf16>)
+      %w16_1 = vector.concat<0> %v8_2, %v8_3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_1 = vector.load %xv[%t_row, %kb, %c1_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_1 = vector.fragment<lhs> %xa_1 shape [%c16, %c16] : vector<16xf16>
+      %bf_1 = vector.fragment<rhs> %w16_1 shape [%c16, %c16] : vector<16xf16>
+      %ma_1 = vector.mma %af_1, %bf_1, %ma_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_4 = index.constant 4 : index
+      %widx_5 = index.constant 5 : index
+      %cw_4 = view.load %wv[%tile_m, %kb, %widx_4, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_5 = view.load %wv[%tile_m, %kb, %widx_5, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_4 = func.call @k_fp4d_bitforge_unpack8(%cw_4) : (i32) -> (vector<8xf16>)
+      %v8_5 = func.call @k_fp4d_bitforge_unpack8(%cw_5) : (i32) -> (vector<8xf16>)
+      %w16_2 = vector.concat<0> %v8_4, %v8_5 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_2 = vector.load %xv[%t_row, %kb, %c2_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_2 = vector.fragment<lhs> %xa_2 shape [%c16, %c16] : vector<16xf16>
+      %bf_2 = vector.fragment<rhs> %w16_2 shape [%c16, %c16] : vector<16xf16>
+      %ma_2 = vector.mma %af_2, %bf_2, %ma_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_6 = index.constant 6 : index
+      %widx_7 = index.constant 7 : index
+      %cw_6 = view.load %wv[%tile_m, %kb, %widx_6, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_7 = view.load %wv[%tile_m, %kb, %widx_7, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_6 = func.call @k_fp4d_bitforge_unpack8(%cw_6) : (i32) -> (vector<8xf16>)
+      %v8_7 = func.call @k_fp4d_bitforge_unpack8(%cw_7) : (i32) -> (vector<8xf16>)
+      %w16_3 = vector.concat<0> %v8_6, %v8_7 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_3 = vector.load %xv[%t_row, %kb, %c3_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_3 = vector.fragment<lhs> %xa_3 shape [%c16, %c16] : vector<16xf16>
+      %bf_3 = vector.fragment<rhs> %w16_3 shape [%c16, %c16] : vector<16xf16>
+      %ma_3 = vector.mma %af_3, %bf_3, %ma_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_8 = index.constant 8 : index
+      %widx_9 = index.constant 9 : index
+      %cw_8 = view.load %wv[%tile_m, %kb, %widx_8, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_9 = view.load %wv[%tile_m, %kb, %widx_9, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_8 = func.call @k_fp4d_bitforge_unpack8(%cw_8) : (i32) -> (vector<8xf16>)
+      %v8_9 = func.call @k_fp4d_bitforge_unpack8(%cw_9) : (i32) -> (vector<8xf16>)
+      %w16_4 = vector.concat<0> %v8_8, %v8_9 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_4 = vector.load %xv[%t_row, %kb, %c4_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_4 = vector.fragment<lhs> %xa_4 shape [%c16, %c16] : vector<16xf16>
+      %bf_4 = vector.fragment<rhs> %w16_4 shape [%c16, %c16] : vector<16xf16>
+      %ma_4 = vector.mma %af_4, %bf_4, %ma_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_10 = index.constant 10 : index
+      %widx_11 = index.constant 11 : index
+      %cw_10 = view.load %wv[%tile_m, %kb, %widx_10, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_11 = view.load %wv[%tile_m, %kb, %widx_11, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_10 = func.call @k_fp4d_bitforge_unpack8(%cw_10) : (i32) -> (vector<8xf16>)
+      %v8_11 = func.call @k_fp4d_bitforge_unpack8(%cw_11) : (i32) -> (vector<8xf16>)
+      %w16_5 = vector.concat<0> %v8_10, %v8_11 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_5 = vector.load %xv[%t_row, %kb, %c5_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_5 = vector.fragment<lhs> %xa_5 shape [%c16, %c16] : vector<16xf16>
+      %bf_5 = vector.fragment<rhs> %w16_5 shape [%c16, %c16] : vector<16xf16>
+      %ma_5 = vector.mma %af_5, %bf_5, %ma_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_12 = index.constant 12 : index
+      %widx_13 = index.constant 13 : index
+      %cw_12 = view.load %wv[%tile_m, %kb, %widx_12, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_13 = view.load %wv[%tile_m, %kb, %widx_13, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_12 = func.call @k_fp4d_bitforge_unpack8(%cw_12) : (i32) -> (vector<8xf16>)
+      %v8_13 = func.call @k_fp4d_bitforge_unpack8(%cw_13) : (i32) -> (vector<8xf16>)
+      %w16_6 = vector.concat<0> %v8_12, %v8_13 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_6 = vector.load %xv[%t_row, %kb, %c6_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_6 = vector.fragment<lhs> %xa_6 shape [%c16, %c16] : vector<16xf16>
+      %bf_6 = vector.fragment<rhs> %w16_6 shape [%c16, %c16] : vector<16xf16>
+      %ma_6 = vector.mma %af_6, %bf_6, %ma_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %widx_14 = index.constant 14 : index
+      %widx_15 = index.constant 15 : index
+      %cw_14 = view.load %wv[%tile_m, %kb, %widx_14, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %cw_15 = view.load %wv[%tile_m, %kb, %widx_15, %r16] : view<[%m16]x[%k128]x16x16xi32> -> i32
+      %v8_14 = func.call @k_fp4d_bitforge_unpack8(%cw_14) : (i32) -> (vector<8xf16>)
+      %v8_15 = func.call @k_fp4d_bitforge_unpack8(%cw_15) : (i32) -> (vector<8xf16>)
+      %w16_7 = vector.concat<0> %v8_14, %v8_15 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %xa_7 = vector.load %xv[%t_row, %kb, %c7_idx, %c0] : view<[%T]x[%k128]x8x16xf16> -> vector<16xf16>
+      %af_7 = vector.fragment<lhs> %xa_7 shape [%c16, %c16] : vector<16xf16>
+      %bf_7 = vector.fragment<rhs> %w16_7 shape [%c16, %c16] : vector<16xf16>
+      %ma_7 = vector.mma %af_7, %bf_7, %ma_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %sc_v8 = vector.splat %sc_f : vector<8xf32>
+      %na = vector.fmaf %ma_7, %sc_v8, %acc : vector<8xf32>
+      scf.yield %na : vector<8xf32>
+    }
+    %r_bf = vector.fptrunc %acc_f : vector<8xf32> to vector<8xbf16>
+    %r_f32 = vector.extf %r_bf : vector<8xbf16> to vector<8xf32>
+    %out_v = scf.select %round_bf16, %r_f32, %acc_f : vector<8xf32>
+    %frag = vector.fragment<result> %out_v shape [%c16, %c16] : vector<8xf32>
+    %n_base = index.mul %tile_m, %c16 : index
+    %ov = buffer.view %out[%o0] : buffer -> view<[%T]x[%M]xf32>
+    vector.fragment.store<result> %frag, %ov[%t_base, %n_base] shape [%c16, %c16] : vector<8xf32>, view<[%T]x[%M]xf32>
+  }
+  template.return
+}
+
+template.def<@linear.bitforge_fp4_wmma16> target(@k_fp4d_rdna3) requires [#target.subgroup.size<32>] @k_k_fp4d_bitforge_fp4_wmma16_rdna3(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer) {
+  template.apply<@linear.bitforge_fp4_wmma16.body>(%M, %K, %T, %round_bf16, %x, %codes, %scales, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@linear.bitforge_fp4_wmma16> target(@k_fp4d_rdna4) requires [#target.subgroup.size<32>] @k_k_fp4d_bitforge_fp4_wmma16_rdna4(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer) {
+  template.apply<@linear.bitforge_fp4_wmma16.body>(%M, %K, %T, %round_bf16, %x, %codes, %scales, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+

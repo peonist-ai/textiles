@@ -17,6 +17,34 @@ from kernels.packers.q4_0 import dequantize_q4_0_aligned, quantize_q4_0_aligned
 from kernels.packers.q4_k import q4k_decode_matrix, q4k_encode_matrix
 from kernels.packers.vq12 import dequantize_vq12_expert, pack_vq12_idx8, unpack_vq12_idx8
 from kernels.packers.vq13 import dequantize_vq13, pack_vq13_indices, unpack_vq13_indices
+from kernels.packers.wht import (
+    block_gptq_quantize,
+    e4m3fn_decode_pos,
+    e4m3fn_encode_pos,
+    make_wht64_signs,
+    pack_symbols_lsb_u32,
+    smooth_wht64_transform,
+    unpack_symbols_lsb_u32,
+    wht64_forward,
+)
+from kernels.packers.selfsynth import (
+    SELFSYNTH_SPECS,
+    dequantize_selfsynth,
+    pack_selfsynth,
+    pack_selfsynth_moe,
+)
+from kernels.packers.fp4_direct import (
+    dequantize_bitforge_fp4,
+    dequantize_permnf4,
+    pack_bitforge_fp4,
+    pack_permnf4,
+)
+from kernels.packers.zero_lds_2b import (
+    dequantize_sp_bitforge_swar_2b,
+    dequantize_symperm4d,
+    pack_sp_bitforge_swar_2b,
+    pack_symperm4d,
+)
 
 
 class TestPackers(unittest.TestCase):
@@ -119,6 +147,116 @@ class TestPackers(unittest.TestCase):
         dec = dequantize_vq13(d_idx, cb, gains)
         self.assertEqual(dec.shape, (2, 16, 256))
         self.assertTrue(np.all(np.isfinite(dec)))
+
+    def test_wht64_smooth_e4m3_and_lsb_bitpack(self) -> None:
+        rng = np.random.default_rng(10)
+        W = rng.standard_normal((16, 256), dtype=np.float32)
+        x = rng.standard_normal((4, 256), dtype=np.float32)
+        act_rms = np.exp(rng.uniform(-1.5, 1.5, size=256)).astype(np.float32)
+        signs = make_wht64_signs(256, seed=7)
+        # Orthonormal involution
+        np.testing.assert_allclose(wht64_forward(wht64_forward(x)), x, atol=1e-5, rtol=1e-5)
+        # Smooth + WHT64 linear identity: W_rot @ WHT64(x * signs_eff) == W @ x
+        W_rot, signs_eff = smooth_wht64_transform(W, signs, act_rms=act_rms, gamma=0.5)
+        x_rot = wht64_forward(x * signs_eff[None, :])
+        np.testing.assert_allclose(x_rot @ W_rot.T, x @ W.T, atol=1e-3, rtol=1e-4)
+
+        # Positive E4M3FN codec exact subnormals + normals matching Loom bit formula
+        all_b = np.arange(127, dtype=np.uint8)
+        dec = e4m3fn_decode_pos(all_b)
+        self.assertEqual(float(dec[0]), 0.0)
+        self.assertEqual(float(dec[1]), 2.0 ** -9)
+        self.assertEqual(float(dec[8]), 2.0 ** -6)
+        self.assertEqual(float(dec[126]), 448.0)
+        np.testing.assert_array_equal(e4m3fn_encode_pos(dec), all_b)
+
+        # LSB bitpack exact roundtrip across R in {3, 4, 5, 6}
+        for R, steps in [(3, 32), (4, 8), (5, 32), (6, 16)]:
+            syms = rng.integers(0, 1 << R, size=(5, steps), dtype=np.uint32)
+            packed = pack_symbols_lsb_u32(syms, R)
+            back = unpack_symbols_lsb_u32(packed, R, steps)
+            np.testing.assert_array_equal(back, syms)
+
+    def test_selfsynth_all_modes_moe_and_hv_viterbi(self) -> None:
+        rng = np.random.default_rng(11)
+        W = rng.standard_normal((16, 128), dtype=np.float32)
+        min_snr = {
+            "dualperm_4b": 20.0,
+            "dualperm_3b": 15.0,
+            "dualperm_2b": 10.0,
+            "swar_1p5b": 7.5,
+            "swar_v4_1p25b": 5.8,
+            "swar_v4_1p5b": 7.2,
+        }
+        for mode, thresh in min_snr.items():
+            spec = SELFSYNTH_SPECS[mode]
+            codes, scales = pack_selfsynth(W, mode)
+            self.assertEqual(codes.shape, (1, 1, spec.nw, 16))
+            self.assertEqual(scales.shape, (1, 1, 16))
+            rec = dequantize_selfsynth(codes, scales, mode)
+            snr = 10.0 * np.log10(np.mean(W ** 2) / np.mean((W - rec) ** 2))
+            self.assertGreater(snr, thresh, f"{mode} SNR {snr:.2f} dB <= {thresh}")
+
+        # HV-Viterbi must strictly improve Hessian-weighted output SNR under skewed channels
+        h_diag = np.ones(128, dtype=np.float32)
+        h_diag[:16] = 50.0
+        c_u, s_u = pack_selfsynth(W, "swar_v4_1p25b")
+        c_h, s_h = pack_selfsynth(W, "swar_v4_1p25b", h_diag=h_diag)
+        rec_u = dequantize_selfsynth(c_u, s_u, "swar_v4_1p25b")
+        rec_h = dequantize_selfsynth(c_h, s_h, "swar_v4_1p25b")
+        err_u = float(np.mean(((W - rec_u) ** 2) * h_diag[None, :]))
+        err_h = float(np.mean(((W - rec_h) ** 2) * h_diag[None, :]))
+        self.assertLess(err_h, err_u)
+
+        # MoE packing shape check
+        W_moe = rng.standard_normal((3, 16, 128), dtype=np.float32)
+        c_m, s_m = pack_selfsynth_moe(W_moe, "swar_v4_1p25b")
+        self.assertEqual(c_m.shape, (3, 1, 1, 5, 16))
+        self.assertEqual(s_m.shape, (3, 1, 1, 16))
+
+        # Block-GPTQ wrapper check
+        W2 = rng.standard_normal((16, 256), dtype=np.float32)
+        X_cal = rng.standard_normal((512, 256), dtype=np.float32)
+        H = (X_cal.T @ X_cal) / 512.0
+        def _q_blk(wb: np.ndarray, hd: np.ndarray) -> np.ndarray:
+            c, s = pack_permnf4(wb)
+            return dequantize_permnf4(c, s)
+        W_gptq = block_gptq_quantize(W2, H, _q_blk, block_size=128)
+        self.assertEqual(W_gptq.shape, (16, 256))
+        self.assertTrue(np.all(np.isfinite(W_gptq)))
+
+    def test_fp4_direct_and_zero_lds_2b_roundtrip(self) -> None:
+        rng = np.random.default_rng(12)
+        W = rng.standard_normal((32, 256), dtype=np.float32)
+
+        c_nf4, s_nf4 = pack_permnf4(W)
+        self.assertEqual(c_nf4.shape, (2, 2, 16, 16))
+        self.assertEqual(s_nf4.shape, (2, 2, 16))
+        rec_nf4 = dequantize_permnf4(c_nf4, s_nf4)
+        snr_nf4 = 10.0 * np.log10(np.mean(W ** 2) / np.mean((W - rec_nf4) ** 2))
+        self.assertGreater(snr_nf4, 19.3)
+
+        c_bf4, s_bf4 = pack_bitforge_fp4(W)
+        self.assertEqual(c_bf4.shape, (2, 2, 16, 16))
+        self.assertEqual(s_bf4.shape, (2, 2, 16))
+        rec_bf4 = dequantize_bitforge_fp4(c_bf4, s_bf4)
+        snr_bf4 = 10.0 * np.log10(np.mean(W ** 2) / np.mean((W - rec_bf4) ** 2))
+        self.assertGreater(snr_bf4, 19.3)
+
+        c_sym, s_sym = pack_symperm4d(W)
+        self.assertEqual(c_sym.shape, (2, 2, 8, 16))
+        self.assertEqual(s_sym.shape, (2, 2, 16))
+        rec_sym = dequantize_symperm4d(c_sym, s_sym)
+        snr_sym = 10.0 * np.log10(np.mean(W ** 2) / np.mean((W - rec_sym) ** 2))
+        self.assertGreater(snr_sym, 9.4)
+
+        W_small = W[:16, :128]
+        c_swar, s_swar = pack_sp_bitforge_swar_2b(W_small)
+        self.assertEqual(c_swar.shape, (1, 1, 8, 16))
+        self.assertEqual(s_swar.shape, (1, 1, 16))
+        rec_swar = dequantize_sp_bitforge_swar_2b(c_swar, s_swar)
+        snr_swar = 10.0 * np.log10(np.mean(W_small ** 2) / np.mean((W_small - rec_swar) ** 2))
+        self.assertGreater(snr_swar, 10.0)
 
 
 if __name__ == "__main__":

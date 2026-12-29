@@ -37,6 +37,20 @@ from kernels.packers.q4_0 import dequantize_q4_0_aligned, quantize_q4_0_aligned
 from kernels.packers.q4_k import q4k_decode_matrix, q4k_encode_matrix
 from kernels.packers.vq12 import dequantize_vq12_expert, pack_vq12_idx8
 from kernels.packers.vq13 import dequantize_vq13, pack_vq13_indices
+from kernels.packers.wht import make_wht64_signs, wht64_forward
+from kernels.packers.selfsynth import dequantize_selfsynth, pack_selfsynth, pack_selfsynth_moe
+from kernels.packers.fp4_direct import (
+    dequantize_bitforge_fp4,
+    dequantize_permnf4,
+    pack_bitforge_fp4,
+    pack_permnf4,
+)
+from kernels.packers.zero_lds_2b import (
+    dequantize_sp_bitforge_swar_2b,
+    dequantize_symperm4d,
+    pack_sp_bitforge_swar_2b,
+    pack_symperm4d,
+)
 
 
 def gen_bf16_wmma_case(work: Path) -> dict:
@@ -2826,6 +2840,248 @@ check.case public @test_w8_parity {{
     }
 
 
+def gen_pr50_quant_case(work: Path) -> dict:
+    # Non-multiple-of-64 M=80 (5 M/16 tiles -> exercises ceil(M/64)=2 WGs & partial wave guard!),
+    # K=256 (2 K/128 blocks), T_gemv=1, T_wmma=16, E_moe=3, T_moe=3.
+    M, K, T_w = 80, 256, 16
+    E_m, T_m = 3, 3
+    gx = (M + 63) // 64
+    rng = np.random.default_rng(5050)
+
+    # 1. WHT-64 (F32 & F16) with arbitrary per-channel signs_eff (Smooth fused)
+    x_wht = rng.normal(0.0, 0.5, size=(4, K)).astype(np.float32)
+    signs_eff = make_wht64_signs(K, seed=50) * rng.uniform(0.3, 2.5, size=K).astype(np.float32)
+    wht_ref_f32 = wht64_forward(x_wht * signs_eff[None, :]).astype(np.float32)
+    wht_ref_f16 = wht_ref_f32.astype(np.float16).astype(np.float32)
+
+    np.save(work / "p50_wht_x.npy", x_wht.reshape(-1))
+    np.save(work / "p50_wht_s.npy", signs_eff.reshape(-1))
+
+    # Shared activations for GEMV (T=1) and WMMA16 (T=16)
+    x16 = rng.normal(0.0, 0.35, size=(T_w, K)).astype(np.float16)
+    x16_f32 = x16.astype(np.float32)
+    x1 = x16[:1].copy()
+    x1_f32 = x1.astype(np.float32)
+    np.save(work / "p50_x1.npy", x1.reshape(-1))
+    np.save(work / "p50_x16.npy", x16.reshape(-1))
+
+    W = rng.normal(0.0, 0.4, size=(M, K)).astype(np.float32)
+
+    # Pack every format and compute exact reference matmuls
+    formats: list[dict] = []
+    def add_fmt(tag: str, tpl: str, codes: np.ndarray, scales: np.ndarray, w_rec: np.ndarray, sc_ty: str) -> None:
+        c_path = work / f"p50_{tag}_c.npy"
+        s_path = work / f"p50_{tag}_s.npy"
+        np.save(c_path, codes.astype(np.int32).reshape(-1))
+        if sc_ty == "i8":
+            np.save(s_path, scales.view(np.int8).reshape(-1))
+        else:
+            np.save(s_path, scales.astype(np.float16).reshape(-1))
+        formats.append({
+            "tag": tag,
+            "tpl": tpl,
+            "c_path": c_path,
+            "c_size": int(codes.size),
+            "s_path": s_path,
+            "s_size": int(scales.size),
+            "sc_ty": sc_ty,
+            "ref_g": (x1_f32 @ w_rec.T).astype(np.float32),
+            "ref_w": (x16_f32 @ w_rec.T).astype(np.float32),
+        })
+
+    for tag, mode, tpl in [
+        ("dp4", "dualperm_4b", "selfsynth_dualperm_4b"),
+        ("dp3", "dualperm_3b", "selfsynth_dualperm_3b"),
+        ("dp2", "dualperm_2b", "selfsynth_dualperm_2b"),
+        ("sw15", "swar_1p5b", "selfsynth_swar_1p5b"),
+        ("v4_125", "swar_v4_1p25b", "selfsynth_v4_1p25b"),
+        ("v4_150", "swar_v4_1p5b", "selfsynth_v4_1p5b"),
+    ]:
+        c, s = pack_selfsynth(W, mode)
+        add_fmt(tag, tpl, c, s, dequantize_selfsynth(c, s, mode), "i8")
+
+    c_nf4, s_nf4 = pack_permnf4(W)
+    add_fmt("nf4", "permnf4", c_nf4, s_nf4, dequantize_permnf4(c_nf4, s_nf4), "f16")
+    c_bf4, s_bf4 = pack_bitforge_fp4(W)
+    add_fmt("bf4", "bitforge_fp4", c_bf4, s_bf4, dequantize_bitforge_fp4(c_bf4, s_bf4), "f16")
+    c_sym, s_sym = pack_symperm4d(W)
+    add_fmt("sym4d", "symperm4d", c_sym, s_sym, dequantize_symperm4d(c_sym, s_sym), "i8")
+    c_sw2, s_sw2 = pack_sp_bitforge_swar_2b(W)
+    add_fmt("sw2", "sp_bitforge_swar_2b", c_sw2, s_sw2, dequantize_sp_bitforge_swar_2b(c_sw2, s_sw2), "i8")
+
+    # Indexed MoE GEMV test for SelfSynth-V4 1.31b
+    W_moe = rng.normal(0.0, 0.4, size=(E_m, M, K)).astype(np.float32)
+    c_moe, s_moe = pack_selfsynth_moe(W_moe, "swar_v4_1p25b")
+    x_moe = rng.normal(0.0, 0.35, size=(T_m, K)).astype(np.float16)
+    eids = np.array([2, 0, 1], dtype=np.int32)
+    moe_ref = np.empty((T_m, M), dtype=np.float32)
+    for t in range(T_m):
+        w_e = dequantize_selfsynth(c_moe[eids[t]], s_moe[eids[t]], "swar_v4_1p25b")
+        moe_ref[t] = x_moe[t].astype(np.float32) @ w_e.T
+    np.save(work / "p50_moe_x.npy", x_moe.reshape(-1))
+    np.save(work / "p50_moe_eids.npy", eids)
+    np.save(work / "p50_moe_c.npy", c_moe.astype(np.int32).reshape(-1))
+    np.save(work / "p50_moe_s.npy", s_moe.view(np.int8).reshape(-1))
+
+    decls = [
+        "template.decl @transform.wht64_sign(%K: index, %T: index, %x: buffer, %signs: buffer, %out: buffer)",
+        "template.decl @transform.wht64_sign_f16(%K: index, %T: index, %x: buffer, %signs: buffer, %out: buffer)",
+        "template.decl @linear.selfsynth_v4_1p25b_moe_gemv(%E: index, %M: index, %K: index, %T: index, %round_bf16: i1, %expert_ids: buffer, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)",
+    ]
+    kdefs = [
+        f"""kernel.def target(@test_p50_w32) @test_wht64_f32() {{
+  %gx = index.constant {K // 64} : index
+  %gy = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%th, %c1, %c1) : index
+}} launch(%x: buffer, %s: buffer, %out: buffer) {{
+  %K = index.constant {K} : index
+  %T = index.constant 4 : index
+  template.apply<@transform.wht64_sign>(%K, %T, %x, %s, %out) : (index, index, buffer, buffer, buffer)
+  kernel.return
+}}""",
+        f"""kernel.def target(@test_p50_w32) @test_wht64_f16() {{
+  %gx = index.constant {K // 64} : index
+  %gy = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%th, %c1, %c1) : index
+}} launch(%x: buffer, %s: buffer, %out: buffer) {{
+  %K = index.constant {K} : index
+  %T = index.constant 4 : index
+  template.apply<@transform.wht64_sign_f16>(%K, %T, %x, %s, %out) : (index, index, buffer, buffer, buffer)
+  kernel.return
+}}""",
+        f"""kernel.def target(@test_p50_w32) @test_moe_v4_125() {{
+  %gx = index.constant {gx} : index
+  %gy = index.constant {T_m} : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%th, %c1, %c1) : index
+}} launch(%eids: buffer, %x: buffer, %c: buffer, %s: buffer, %out: buffer) {{
+  %E = index.constant {E_m} : index
+  %M = index.constant {M} : index
+  %K = index.constant {K} : index
+  %T = index.constant {T_m} : index
+  %rb = scalar.constant false : i1
+  template.apply<@linear.selfsynth_v4_1p25b_moe_gemv>(%E, %M, %K, %T, %rb, %eids, %x, %c, %s, %out) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}}""",
+    ]
+    cases_ir = [
+        f"""check.case public @test_wht64_parity {{
+  %x = check.file.read.npy path("{work / 'p50_wht_x.npy'}") : tensor<{4 * K}xf32>
+  %s = check.file.read.npy path("{work / 'p50_wht_s.npy'}") : tensor<{K}xf32>
+  %o32 = check.generate.fill value(0.0) : tensor<{4 * K}xf32>
+  %o16 = check.generate.fill value(0.0) : tensor<{4 * K}xf16>
+  kernel.launch @test_wht64_f32(%x, %s, %o32) : (tensor<{4 * K}xf32>, tensor<{K}xf32>, tensor<{4 * K}xf32>)
+  kernel.launch @test_wht64_f16(%x, %s, %o16) : (tensor<{4 * K}xf32>, tensor<{K}xf32>, tensor<{4 * K}xf16>)
+  check.file.write.npy value(%o32) path("p50_wht32_out.npy") mode(always) : tensor<{4 * K}xf32>
+  check.file.write.npy value(%o16) path("p50_wht16_out.npy") mode(always) : tensor<{4 * K}xf16>
+  check.return
+}}""",
+        f"""check.case public @test_moe_v4_parity {{
+  %eids = check.file.read.npy path("{work / 'p50_moe_eids.npy'}") : tensor<{T_m}xi32>
+  %x = check.file.read.npy path("{work / 'p50_moe_x.npy'}") : tensor<{T_m * K}xf16>
+  %c = check.file.read.npy path("{work / 'p50_moe_c.npy'}") : tensor<{c_moe.size}xi32>
+  %s = check.file.read.npy path("{work / 'p50_moe_s.npy'}") : tensor<{s_moe.size}xi8>
+  %o = check.generate.fill value(0.0) : tensor<{T_m * M}xf32>
+  kernel.launch @test_moe_v4_125(%eids, %x, %c, %s, %o) : (tensor<{T_m}xi32>, tensor<{T_m * K}xf16>, tensor<{c_moe.size}xi32>, tensor<{s_moe.size}xi8>, tensor<{T_m * M}xf32>)
+  check.file.write.npy value(%o) path("p50_moe_out.npy") mode(always) : tensor<{T_m * M}xf32>
+  check.return
+}}""",
+    ]
+    test_names = ["@test_wht64_parity", "@test_moe_v4_parity"]
+
+    for fm in formats:
+        tag, tpl, sc_ty = fm["tag"], fm["tpl"], fm["sc_ty"]
+        decls.append(f"template.decl @linear.{tpl}_gemv(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)")
+        decls.append(f"template.decl @linear.{tpl}_wmma16(%M: index, %K: index, %T: index, %round_bf16: i1, %x: buffer, %codes: buffer, %scales: buffer, %out: buffer)")
+        kdefs.append(f"""kernel.def target(@test_p50_w32) @test_{tag}_gemv() {{
+  %gx = index.constant {gx} : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
+}} launch(%x: buffer, %c: buffer, %s: buffer, %out: buffer) {{
+  %M = index.constant {M} : index
+  %K = index.constant {K} : index
+  %T = index.constant 1 : index
+  %rb = scalar.constant false : i1
+  template.apply<@linear.{tpl}_gemv>(%M, %K, %T, %rb, %x, %c, %s, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}}""")
+        kdefs.append(f"""kernel.def target(@test_p50_w32) @test_{tag}_wmma() {{
+  %gx = index.constant {gx} : index
+  %gy = index.constant {T_w // 16} : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 128 : index
+  kernel.launch.config workgroups(%gx, %gy, %c1) workgroup_size(%th, %c1, %c1) : index
+}} launch(%x: buffer, %c: buffer, %s: buffer, %out: buffer) {{
+  %M = index.constant {M} : index
+  %K = index.constant {K} : index
+  %T = index.constant {T_w} : index
+  %rb = scalar.constant false : i1
+  template.apply<@linear.{tpl}_wmma16>(%M, %K, %T, %rb, %x, %c, %s, %out) : (index, index, index, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}}""")
+        cases_ir.append(f"""check.case public @test_{tag}_parity {{
+  %x1 = check.file.read.npy path("{work / 'p50_x1.npy'}") : tensor<{K}xf16>
+  %x16 = check.file.read.npy path("{work / 'p50_x16.npy'}") : tensor<{T_w * K}xf16>
+  %c = check.file.read.npy path("{fm['c_path']}") : tensor<{fm['c_size']}xi32>
+  %s = check.file.read.npy path("{fm['s_path']}") : tensor<{fm['s_size']}x{sc_ty}>
+  %og = check.generate.fill value(0.0) : tensor<{M}xf32>
+  %ow = check.generate.fill value(0.0) : tensor<{T_w * M}xf32>
+  kernel.launch @test_{tag}_gemv(%x1, %c, %s, %og) : (tensor<{K}xf16>, tensor<{fm['c_size']}xi32>, tensor<{fm['s_size']}x{sc_ty}>, tensor<{M}xf32>)
+  kernel.launch @test_{tag}_wmma(%x16, %c, %s, %ow) : (tensor<{T_w * K}xf16>, tensor<{fm['c_size']}xi32>, tensor<{fm['s_size']}x{sc_ty}>, tensor<{T_w * M}xf32>)
+  check.file.write.npy value(%og) path("p50_{tag}_g.npy") mode(always) : tensor<{M}xf32>
+  check.file.write.npy value(%ow) path("p50_{tag}_w.npy") mode(always) : tensor<{T_w * M}xf32>
+  check.return
+}}""")
+        test_names.append(f"@test_{tag}_parity")
+
+    loom = (
+        "amdgpu.target<gfx11-generic> @test_p50_w32 {subgroup_size = 32}\n\n"
+        + "\n".join(decls)
+        + "\n\n"
+        + "\n\n".join(kdefs)
+        + "\n\n"
+        + "\n\n".join(cases_ir)
+        + "\n"
+    )
+    p = work / "test_pr50_quant.loom"
+    p.write_text(loom, encoding="utf-8")
+
+    def verify() -> str:
+        e_w32 = float(np.max(np.abs(np.load(work / "p50_wht32_out.npy").reshape(4, K) - wht_ref_f32)))
+        e_w16 = float(np.max(np.abs(np.load(work / "p50_wht16_out.npy").reshape(4, K).astype(np.float32) - wht_ref_f16)))
+        e_moe = float(np.max(np.abs(np.load(work / "p50_moe_out.npy").reshape(T_m, M) - moe_ref)))
+        assert e_w32 < 1e-5 and e_w16 < 2e-3 and e_moe < 2e-2, f"wht/moe err: w32={e_w32}, w16={e_w16}, moe={e_moe}"
+        errs = [f"wht32={e_w32:.1e}", f"wht16={e_w16:.1e}", f"moe={e_moe:.1e}"]
+        for fm in formats:
+            tag = fm["tag"]
+            eg = float(np.max(np.abs(np.load(work / f"p50_{tag}_g.npy").reshape(1, M) - fm["ref_g"])))
+            ew = float(np.max(np.abs(np.load(work / f"p50_{tag}_w.npy").reshape(T_w, M) - fm["ref_w"])))
+            assert eg < 3e-2 and ew < 1e-2, f"{tag} mismatch: gemv={eg}, wmma={ew}"
+            errs.append(f"{tag}=({eg:.1e}/{ew:.1e})")
+        return ", ".join(errs)
+
+    return {
+        "name": "pr50 quant (wht64 + selfsynth 4b/3b/2b/1.5b/1.31b/moe + permnf4/bitforge + symperm4d/swar2b)",
+        "file": p,
+        "libraries": [
+            REPO_ROOT / "kernels/norm_rope/wht64.loom",
+            REPO_ROOT / "kernels/linear/selfsynth_dualperm.loom",
+            REPO_ROOT / "kernels/linear/selfsynth_v2.loom",
+            REPO_ROOT / "kernels/linear/selfsynth_v4.loom",
+            REPO_ROOT / "kernels/linear/fp4_direct.loom",
+            REPO_ROOT / "kernels/linear/zero_lds_2b.loom",
+        ],
+        "test_cases": test_names,
+        "verify": verify,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--loom-bin", default="/arboretum/zaya-loom.*", help="Path or glob to Loom bin dir")
@@ -2862,6 +3118,7 @@ def main() -> int:
             gen_wave6_case(work),
             gen_wave7_case(work),
             gen_wave8_case(work),
+            gen_pr50_quant_case(work),
         ]
 
         for meta in cases:

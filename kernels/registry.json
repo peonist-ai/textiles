@@ -57,6 +57,23 @@
         "motif/rotary",
         "linear/bf16_wmma"
       ]
+    },
+    "quant-selfsynth": {
+      "description": "PR #50 SelfSynth-LDS zero-disk trellis quantization kit (1.31–4.06 bpw, unified 64B-coalesced GEMV + dual-target RDNA3/RDNA4 WMMA16 + Smooth+WHT64)",
+      "modules": [
+        "norm_rope/wht64",
+        "linear/selfsynth_dualperm",
+        "linear/selfsynth_v2",
+        "linear/selfsynth_v4"
+      ]
+    },
+    "quant-zero-lds": {
+      "description": "PR #50 Zero-LDS direct-FP16 quantization kit (PermNF4 & BitForge-FP4 4.125 bpw, SymPerm4D & SP-BitForge-SWAR 2.0625 bpw, 0 B LDS, unified GEMV + WMMA16 + Smooth+WHT64)",
+      "modules": [
+        "norm_rope/wht64",
+        "linear/fp4_direct",
+        "linear/zero_lds_2b"
+      ]
     }
   },
   "modules": {
@@ -731,6 +748,130 @@
         "revision": "115655e4c1b4433520d5fdc50bf75b4087c05418",
         "license_path": "LICENSE"
       }
+    },
+    "norm_rope/wht64": {
+      "family": "norm_rope",
+      "status": "ready",
+      "source": "kernels/norm_rope/wht64.loom",
+      "dest": "motif/wht64.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/wht.py",
+      "templates": [
+        "@transform.wht64_value",
+        "@transform.wht64_sign",
+        "@transform.wht64_sign_f16"
+      ],
+      "summary": "64-point signed Walsh-Hadamard Transform (256 B LDS, wave32 XOR shuffle) with per-channel fused Smooth equalization and direct F32/F16 output."
+    },
+    "linear/selfsynth_dualperm": {
+      "family": "linear",
+      "status": "ready",
+      "source": "kernels/linear/selfsynth_dualperm.loom",
+      "dest": "motif/selfsynth_dualperm.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32",
+        "gfx11-generic:wave32",
+        "gfx12-generic:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/selfsynth.py",
+      "templates": [
+        "@linear.selfsynth_dualperm_4b_gemv",
+        "@linear.selfsynth_dualperm_4b_wmma16",
+        "@linear.selfsynth_dualperm_3b_gemv",
+        "@linear.selfsynth_dualperm_3b_wmma16"
+      ],
+      "summary": "SelfSynth-LDS DualPerm-HiB 4.0625 bpw & 3.0625 bpw (L=12, V=1, 8 KiB LDS, 0 B disk codebook) unified 64B-coalesced GEMV and dual-target FP16 WMMA16."
+    },
+    "linear/selfsynth_v2": {
+      "family": "linear",
+      "status": "ready",
+      "source": "kernels/linear/selfsynth_v2.loom",
+      "dest": "motif/selfsynth_v2.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32",
+        "gfx11-generic:wave32",
+        "gfx12-generic:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/selfsynth.py",
+      "templates": [
+        "@linear.selfsynth_dualperm_2b_gemv",
+        "@linear.selfsynth_dualperm_2b_wmma16",
+        "@linear.selfsynth_swar_1p5b_gemv",
+        "@linear.selfsynth_swar_1p5b_wmma16"
+      ],
+      "summary": "SelfSynth-LDS V=2 DualPerm 2.0625 bpw & SWAR 1.5625 bpw (L=12, 16 KiB LDS, 0 B disk codebook) unified 64B-coalesced GEMV and dual-target FP16 WMMA16."
+    },
+    "linear/selfsynth_v4": {
+      "family": "linear",
+      "status": "ready",
+      "source": "kernels/linear/selfsynth_v4.loom",
+      "dest": "motif/selfsynth_v4.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32",
+        "gfx11-generic:wave32",
+        "gfx12-generic:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/selfsynth.py",
+      "templates": [
+        "@linear.selfsynth_v4_1p25b_gemv",
+        "@linear.selfsynth_v4_1p25b_wmma16",
+        "@linear.selfsynth_v4_1p5b_gemv",
+        "@linear.selfsynth_v4_1p5b_wmma16",
+        "@linear.selfsynth_v4_1p25b_moe_gemv"
+      ],
+      "summary": "SelfSynth-LDS V=4 1.3125 bpw & 1.5625 bpw (4D phi_4 SWAR, 32 KiB LDS, 0 B disk codebook) unified GEMV, dual-target FP16 WMMA16, and indexed MoE GEMV."
+    },
+    "linear/fp4_direct": {
+      "family": "linear",
+      "status": "ready",
+      "source": "kernels/linear/fp4_direct.loom",
+      "dest": "motif/fp4_direct.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32",
+        "gfx11-generic:wave32",
+        "gfx12-generic:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/fp4_direct.py",
+      "templates": [
+        "@linear.permnf4_gemv",
+        "@linear.permnf4_wmma16",
+        "@linear.bitforge_fp4_gemv",
+        "@linear.bitforge_fp4_wmma16"
+      ],
+      "summary": "Zero-LDS Zero-Trellis 4.125 bpw direct-FP16 PermNF4 (1-LUT v_perm_b32) and BitForge-FP4 (0-LUT SWAR) unified GEMV and dual-target FP16 WMMA16."
+    },
+    "linear/zero_lds_2b": {
+      "family": "linear",
+      "status": "ready",
+      "source": "kernels/linear/zero_lds_2b.loom",
+      "dest": "motif/zero_lds_2b.loom",
+      "license": "Apache-2.0",
+      "targets": [
+        "device:wave32",
+        "gfx11-generic:wave32",
+        "gfx12-generic:wave32"
+      ],
+      "requires": [],
+      "packer": "kernels/packers/zero_lds_2b.py",
+      "templates": [
+        "@linear.symperm4d_gemv",
+        "@linear.symperm4d_wmma16",
+        "@linear.sp_bitforge_swar_2b_gemv",
+        "@linear.sp_bitforge_swar_2b_wmma16"
+      ],
+      "summary": "Zero-LDS 2.0625 bpw direct-FP16 SymPerm4D (0-Trellis 4D register LUT) and SP-BitForge-SWAR (0-LUT SWAR trellis) unified GEMV and dual-target FP16 WMMA16."
     }
   }
 }
