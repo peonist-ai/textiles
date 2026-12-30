@@ -90,5 +90,29 @@
     }
   ],
   "loom_version": "0.3.0",
-  "tested_with": "stock halogen-flash-server 0.26.0 on AMD Strix Halo (gfx1151, 128 GiB, default 110 GB --memory_bytes with NO wrapper: 106.08 GB resident = 98.83 GB SelfSynth-V4 L0..39 MoE + 3.95 GB W4-N16K16 v2 dense + 0.75 GB IO + 2.55 GB merged DSpark MTP, plus 2x101.4 GB disk-backed Engram): package-native startup in 4.4s (rows=4, max_sessions=4, ctx=65536, prefill_capacity=2048, prefix_cache_capacity=2, draft_depth=5, llm.logits=false); real completion smoke PASS; RAM prefix hit (5241/5243 tok, 5.35s->0.36s, exact SHA-256 73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049), 2-lane concurrent replay (5241/5243 both, 0.60s, exact SHA-256), and full container restart disk restore (HALOGEN_CACHE_DIR=/cache: 5241/5243 tok / 28.5 MiB restored in 5 ms, cache_hits_total=1, cache_misses_total=0, 83447204 B disk tier, exact SHA-256 parity); 80-step Top-20 live logprobs vs Q4_K dense: GT_PPL=16.050 (vs 16.364, dPPL=-2.06%), Top-1=88.8%, Top-5=100.0%, KL med=0.0284 / mean=0.0407 / p95=0.1279; prefill 2K/4K/8K/12K = 894.3/1008.3/1117.1/1166.8 tok/s; DSpark d=5 decode = 32.44 coding / 25.81 reasoning / 27.98 prose (28.74 tok/s mean); bench.quaternion.sh Phase 1 (HALOGEN_KV_SLOTS=4, completion>=98.6%, 0 errors): tools=91 (+9 vs ds41-vq13 82, 0 loops), hard=84 (tied #1)."
+  "tested_with": "stock halogen-flash-server 0.26.0 on AMD Strix Halo (gfx1151, 128 GiB, default 110 GB --memory_bytes with NO wrapper: 106.08 GB resident = 98.83 GB SelfSynth-V4 L0..39 MoE + 3.95 GB W4-N16K16 v2 dense + 0.75 GB IO + 2.55 GB merged DSpark MTP, plus 2x101.4 GB disk-backed Engram): package-native startup in 4.4s (rows=4, max_sessions=4, ctx=65536, prefill_capacity=2048, prefix_cache_capacity=2, draft_depth=5, llm.logits=false); real completion smoke PASS; RAM prefix hit (5241/5243 tok, 5.35s->0.36s, exact SHA-256 73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049), 2-lane concurrent replay (5241/5243 both, 0.60s, exact SHA-256), and full container restart disk restore (HALOGEN_CACHE_DIR=/cache: 5241/5243 tok / 28.5 MiB restored in 5 ms, cache_hits_total=1, cache_misses_total=0, 83447204 B disk tier, exact SHA-256 parity); 80-step Top-20 live logprobs vs Q4_K dense: GT_PPL=16.050 (vs 16.364, dPPL=-2.06%), Top-1=88.8%, Top-5=100.0%, KL med=0.0284 / mean=0.0407 / p95=0.1279; prefill 2K/4K/8K/12K = 894.3/1008.3/1117.1/1166.8 tok/s; DSpark d=5 decode = 32.44 coding / 25.81 reasoning / 27.98 prose (28.74 tok/s mean); bench.quaternion.sh Phase 1 (HALOGEN_KV_SLOTS=4, completion>=98.6%, 0 errors): tools=91 (+9 vs ds41-vq13 82, 0 loops), hard=84 (tied #1).",
+  "reported": {
+    "commit": "6d7cd72d5e50d7d925a6931c18d463d2d583f09c",
+    "date": "2026-12-29",
+    "halogen_version": "0.26.0",
+    "machine": "Framework Desktop (AMD Ryzen AI Max+ 395, Strix Halo, Radeon 8060S), 128 GiB",
+    "power_limit_w": 100,
+    "method": "Stock ghcr.io/peonist-ai/halogen-flash-server:0.26.0 on AMD Strix Halo (100 W PPT, default 110 GB pool, HALOGEN_KV_SLOTS=4, full 129280 vocab, llm.logits=false). Uncached 12K prefill tok/s measured on v2_qb_shexp (2K/4K/8K/12K = 894.3/1008.3/1117.1/1166.8 tok/s). Decode reports mean DSpark d=5 tok/s across coding (32.44), reasoning (25.81), and prose (27.98). Quality vs Q4_K dense on 80-step Top-20 live logprobs: GT_PPL=16.050 (-2.06%), Top-1=88.8%, Top-5=100.0%, KL med=0.0284 / mean=0.0407 / p95=0.1279. Phase 1 tool-eval: tools=91 (+9 vs ds41-vq13 82, 0 loops), hard=84 (tied #1). Prefix cache and restart disk restore verified on frame (5241/5243 tok, 5 ms disk restore, exact SHA-256 parity).",
+    "prefill": {
+      "prompt_tokens": 12000,
+      "tokens_per_s": 1166.8
+    },
+    "decode": {
+      "tokens_per_s": 28.74
+    },
+    "weights": {
+      "variant": "native",
+      "sources": [
+        {
+          "repository": "Quat3rnion/DeepSeek-V4.1-Flash-1214-SelfSynth-Halogen-Loom",
+          "revision": "a5dd142ff2147f9f6be6c46712a6d1ba30030b89"
+        }
+      ]
+    }
+  }
 }
