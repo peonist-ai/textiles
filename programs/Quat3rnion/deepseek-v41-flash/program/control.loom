@@ -491,18 +491,6 @@ func.def @stage_moe_triple(%source: i32, %key_g: buffer, %key_u: buffer, %key_d:
 
 // Run 1..6 micro-batched chunks (<=64 unique experts each) for a streamed L37..39 VQ12 MoE layer.
 func.def @run_streamed_moe(%source: i32, %plan_st: i32, %exec_st: i32, %n_chunks: i32, %key_g: buffer, %key_u: buffer, %key_d: buffer, %xbuf: ptr<@HalBuffer>, %moe_req: ptr<@HalBuffer>, %moe_meta: ptr<@HalBuffer>, %moe_gi: ptr<@HalBuffer>, %moe_ui: ptr<@HalBuffer>, %moe_di: ptr<@HalBuffer>) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %nc_b = scalar.assume %n_chunks [range(%n_chunks, 1, 6)] : i32
-  %nc = index.cast %nc_b : i32 to index
-  scf.for %ch = [%c0 to %nc step %c1] {
-    %pw = func.call @execute_3(%plan_st, %xbuf, %moe_req, %moe_meta) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-    %pf = func.call @fence(%pw) : (i64) -> (ref<@HalFence>)
-    %wt = ref.borrow %pf : ref<@HalFence> -> ptr<@HalFence>
-    func.call @stage_moe_triple(%source, %key_g, %key_u, %key_d, %moe_gi, %moe_ui, %moe_di, %moe_req, %wt) : (i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalFence>)
-    ref.release %pf : ref<@HalFence>
-    %_ex = func.call @execute_5(%exec_st, %xbuf, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-  }
   func.return
 }
 
@@ -532,15 +520,7 @@ func.def @run_replay_dec(%control_state: buffer, %source: i32, %drafting: i1, %r
   %k39g = buffer.constant utf8("blk.39.moe.gate.indices") : buffer
   %k39u = buffer.constant utf8("blk.39.moe.up.indices") : buffer
   %k39d = buffer.constant utf8("blk.39.moe.down.indices") : buffer
-  %_p0 = func.call @execute_6(%rdst, %residual, %metadata, %origins, %state, %tokens, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-  scf.if %drafting {
-    func.call @run_streamed_moe(%source, %p38, %er144, %c6_i32, %k38g, %k38u, %k38d, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-    %_p2 = func.call @execute_5(%r38, %residual, %metadata, %origins, %state, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-  }
-  %er39 = scf.select %drafting, %er144, %er1 : i32
-  %nc39 = scf.select %drafting, %c6_i32, %c1_i32 : i32
-  func.call @run_streamed_moe(%source, %p39, %er39, %nc39, %k39g, %k39u, %k39d, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-  %done = func.call @execute_4(%r39, %residual, %metadata, %outputs, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  %done = func.call @execute_6(%rdst, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
   func.return %done : i64
 }
 
@@ -1506,15 +1486,15 @@ func.def @ng_ring_push(%state: buffer, %row: index, %seq_pos: i32, %tok: i32) {
   %rb = index.assume %row [range(%row, 0, 3)] : index
   %ng_off = index.constant 8192 : offset
   %ng_hdr = buffer.view %state[%ng_off] : buffer -> view<16xi32>
-  %ring_off = index.constant 8448 : offset
-  %ring = buffer.view %state[%ring_off] : buffer -> view<4x2048xi32>
+  %ring_off = index.constant 44032 : offset
+  %ring = buffer.view %state[%ring_off] : buffer -> view<4x16384xi32>
   %c4 = index.constant 4 : index
   %rp_r = index.add %rb, %c4 : index
   %rp_i = index.assume %rp_r [range(%rp_r, 4, 7)] : index
   %rpos = view.load %ng_hdr[%rp_i] : view<16xi32> -> i32
   %c1_i32 = scalar.constant 1 : i32
-  %c2047_i32 = scalar.constant 2047 : i32
-  %c2048_i32 = scalar.constant 2048 : i32
+  %c2047_i32 = scalar.constant 16383 : i32
+  %c2048_i32 = scalar.constant 16384 : i32
   // Reset ring ONLY on new prompt (seq_pos == 0) or large rewind (seq_pos + 16 < rpos); ignore re-fed last token (seq_pos == rpos - 1).
   %c0_i32 = scalar.constant 0 : i32
   %c16_i32 = scalar.constant 16 : i32
@@ -1528,9 +1508,9 @@ func.def @ng_ring_push(%state: buffer, %row: index, %seq_pos: i32, %tok: i32) {
     %rlen_raw = view.load %ng_hdr[%rb] : view<16xi32> -> i32
     %rlen0 = scf.select %jumped_back, %c0_i32, %rlen_raw : i32
     %slot32 = scalar.andi %rlen0, %c2047_i32 : i32
-    %slot_b = scalar.assume %slot32 [range(%slot32, 0, 2047)] : i32
+    %slot_b = scalar.assume %slot32 [range(%slot32, 0, 16383)] : i32
     %slot = index.cast %slot_b : i32 to index
-    view.store %tok, %ring[%rb, %slot] : i32, view<4x2048xi32>
+    view.store %tok, %ring[%rb, %slot] : i32, view<4x16384xi32>
     %rlen1 = scalar.addi %rlen0, %c1_i32 : i32
     %npos = scalar.addi %seq_pos, %c1_i32 : i32
     view.store %rlen1, %ng_hdr[%rb] : i32, view<16xi32>
@@ -1545,14 +1525,14 @@ func.def @ng_try_6gram(%state: buffer, %row: index, %dd: i32, %cur: index, %word
   %rb = index.assume %row [range(%row, 0, 3)] : index
   %ng_off = index.constant 8192 : offset
   %ng_hdr = buffer.view %state[%ng_off] : buffer -> view<16xi32>
-  %ring_off = index.constant 8448 : offset
-  %ring = buffer.view %state[%ring_off] : buffer -> view<4x2048xi32>
+  %ring_off = index.constant 44032 : offset
+  %ring = buffer.view %state[%ring_off] : buffer -> view<4x16384xi32>
   %fv = buffer.view %flat[%o0] : buffer -> view<[%words]xi32>
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
   %c6_i32 = scalar.constant 6 : i32
-  %c2047_i32 = scalar.constant 2047 : i32
-  %c2048_i32 = scalar.constant 2048 : i32
+  %c2047_i32 = scalar.constant 16383 : i32
+  %c2048_i32 = scalar.constant 16384 : i32
   %rlen = view.load %ng_hdr[%rb] : view<16xi32> -> i32
   %min_need = scalar.addi %c6_i32, %dd : i32
   %enough = scalar.cmpi sgt, %rlen, %min_need : i32
@@ -1581,18 +1561,18 @@ func.def @ng_try_6gram(%state: buffer, %row: index, %dd: i32, %cur: index, %word
     %i2 = index.cast %p2_32 : i32 to index
     %i1 = index.cast %p1_32 : i32 to index
     %i0 = index.cast %p0_32 : i32 to index
-    %i5b = index.assume %i5 [range(%i5, 0, 2047)] : index
-    %i4b = index.assume %i4 [range(%i4, 0, 2047)] : index
-    %i3b = index.assume %i3 [range(%i3, 0, 2047)] : index
-    %i2b = index.assume %i2 [range(%i2, 0, 2047)] : index
-    %i1b = index.assume %i1 [range(%i1, 0, 2047)] : index
-    %i0b = index.assume %i0 [range(%i0, 0, 2047)] : index
-    %t5 = view.load %ring[%rb, %i5b] : view<4x2048xi32> -> i32
-    %t4 = view.load %ring[%rb, %i4b] : view<4x2048xi32> -> i32
-    %t3 = view.load %ring[%rb, %i3b] : view<4x2048xi32> -> i32
-    %t2 = view.load %ring[%rb, %i2b] : view<4x2048xi32> -> i32
-    %t1 = view.load %ring[%rb, %i1b] : view<4x2048xi32> -> i32
-    %t0 = view.load %ring[%rb, %i0b] : view<4x2048xi32> -> i32
+    %i5b = index.assume %i5 [range(%i5, 0, 16383)] : index
+    %i4b = index.assume %i4 [range(%i4, 0, 16383)] : index
+    %i3b = index.assume %i3 [range(%i3, 0, 16383)] : index
+    %i2b = index.assume %i2 [range(%i2, 0, 16383)] : index
+    %i1b = index.assume %i1 [range(%i1, 0, 16383)] : index
+    %i0b = index.assume %i0 [range(%i0, 0, 16383)] : index
+    %t5 = view.load %ring[%rb, %i5b] : view<4x16384xi32> -> i32
+    %t4 = view.load %ring[%rb, %i4b] : view<4x16384xi32> -> i32
+    %t3 = view.load %ring[%rb, %i3b] : view<4x16384xi32> -> i32
+    %t2 = view.load %ring[%rb, %i2b] : view<4x16384xi32> -> i32
+    %t1 = view.load %ring[%rb, %i1b] : view<4x16384xi32> -> i32
+    %t0 = view.load %ring[%rb, %i0b] : view<4x16384xi32> -> i32
 
     // Scan lag = dd+1 .. avail-6 (most recent first!)
     %lag_lo = scalar.addi %dd, %c1_i32 : i32
@@ -1606,39 +1586,39 @@ func.def @ng_try_6gram(%state: buffer, %row: index, %dd: i32, %cur: index, %word
       %cand = scalar.subi %end32, %lag : i32
       %c5s = scalar.andi %cand, %c2047_i32 : i32
       %c5i = index.cast %c5s : i32 to index
-      %c5b = index.assume %c5i [range(%c5i, 0, 2047)] : index
-      %v5 = view.load %ring[%rb, %c5b] : view<4x2048xi32> -> i32
+      %c5b = index.assume %c5i [range(%c5i, 0, 16383)] : index
+      %v5 = view.load %ring[%rb, %c5b] : view<4x16384xi32> -> i32
       %m5 = scalar.cmpi eq, %v5, %t5 : i32
       %hit_all = scf.if %m5 -> (i32) {
         %q4 = scalar.subi %cand, %c1_i32 : i32
         %s4 = scalar.andi %q4, %c2047_i32 : i32
         %j4 = index.cast %s4 : i32 to index
-        %j4b = index.assume %j4 [range(%j4, 0, 2047)] : index
-        %v4 = view.load %ring[%rb, %j4b] : view<4x2048xi32> -> i32
+        %j4b = index.assume %j4 [range(%j4, 0, 16383)] : index
+        %v4 = view.load %ring[%rb, %j4b] : view<4x16384xi32> -> i32
         %m4 = scalar.cmpi eq, %v4, %t4 : i32
         %q3 = scalar.subi %cand, %c2_32 : i32
         %s3 = scalar.andi %q3, %c2047_i32 : i32
         %j3 = index.cast %s3 : i32 to index
-        %j3b = index.assume %j3 [range(%j3, 0, 2047)] : index
-        %v3 = view.load %ring[%rb, %j3b] : view<4x2048xi32> -> i32
+        %j3b = index.assume %j3 [range(%j3, 0, 16383)] : index
+        %v3 = view.load %ring[%rb, %j3b] : view<4x16384xi32> -> i32
         %m3 = scalar.cmpi eq, %v3, %t3 : i32
         %q2 = scalar.subi %cand, %c3_32 : i32
         %s2 = scalar.andi %q2, %c2047_i32 : i32
         %j2 = index.cast %s2 : i32 to index
-        %j2b = index.assume %j2 [range(%j2, 0, 2047)] : index
-        %v2 = view.load %ring[%rb, %j2b] : view<4x2048xi32> -> i32
+        %j2b = index.assume %j2 [range(%j2, 0, 16383)] : index
+        %v2 = view.load %ring[%rb, %j2b] : view<4x16384xi32> -> i32
         %m2 = scalar.cmpi eq, %v2, %t2 : i32
         %q1 = scalar.subi %cand, %c4_32 : i32
         %s1 = scalar.andi %q1, %c2047_i32 : i32
         %j1 = index.cast %s1 : i32 to index
-        %j1b = index.assume %j1 [range(%j1, 0, 2047)] : index
-        %v1 = view.load %ring[%rb, %j1b] : view<4x2048xi32> -> i32
+        %j1b = index.assume %j1 [range(%j1, 0, 16383)] : index
+        %v1 = view.load %ring[%rb, %j1b] : view<4x16384xi32> -> i32
         %m1 = scalar.cmpi eq, %v1, %t1 : i32
         %q0 = scalar.subi %cand, %c5_32 : i32
         %s0 = scalar.andi %q0, %c2047_i32 : i32
         %j0 = index.cast %s0 : i32 to index
-        %j0b = index.assume %j0 [range(%j0, 0, 2047)] : index
-        %v0 = view.load %ring[%rb, %j0b] : view<4x2048xi32> -> i32
+        %j0b = index.assume %j0 [range(%j0, 0, 16383)] : index
+        %v0 = view.load %ring[%rb, %j0b] : view<4x16384xi32> -> i32
         %m0 = scalar.cmpi eq, %v0, %t0 : i32
         %a0 = scalar.andi %m4, %m3 : i1
         %a1 = scalar.andi %m2, %m1 : i1
@@ -1668,8 +1648,8 @@ func.def @ng_try_6gram(%state: buffer, %row: index, %dd: i32, %cur: index, %word
         %src_p = scalar.addi %base_p, %k1_32 : i32
         %src_s = scalar.andi %src_p, %c2047_i32 : i32
         %src_i = index.cast %src_s : i32 to index
-        %src_b = index.assume %src_i [range(%src_i, 0, 2047)] : index
-        %tok_v = view.load %ring[%rb, %src_b] : view<4x2048xi32> -> i32
+        %src_b = index.assume %src_i [range(%src_i, 0, 16383)] : index
+        %tok_v = view.load %ring[%rb, %src_b] : view<4x16384xi32> -> i32
         %dst_off = index.add %kb, %c1 : index
         %dst_r = index.add %cur, %dst_off : index
         %dst_ok = index.cmp ult, %dst_r, %words : index
@@ -2352,11 +2332,7 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
     %v37_st = view.load %l37v_v[%sh_i] : view<128xi32> -> i32
     %v38_st = view.load %l38v_v[%sh_i] : view<128xi32> -> i32
     %v39_st = view.load %l39v_v[%sh_i] : view<128xi32> -> i32
-    %_v0 = func.call @execute_6(%vst, %residual, %metadata, %origins, %state, %tokens, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-    func.call @run_streamed_moe(%source, %p38_e, %me_st, %ep_nc_e, %k38g_e, %k38u_e, %k38d_e, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-    %_v2 = func.call @execute_5(%v38_st, %residual, %metadata, %origins, %state, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-    func.call @run_streamed_moe(%source, %p39_e, %me_st, %ep_nc_e, %k39g_e, %k39u_e, %k39d_e, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-    %done_v = func.call @execute_7(%v39_st, %residual, %metadata, %origins, %state, %committed, %results, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %done_v = func.call @execute_7(%vst, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
     %sc64 = scalar.extui %span_count : i32 to i64
     %rec = scalar.constant 40 : i64
     %len = scalar.muli %sc64, %rec : i64
@@ -2387,13 +2363,7 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
         %a37_st = view.load %l37a_v[%sh_i] : view<128xi32> -> i32
         %a38_st = view.load %l38a_v[%sh_i] : view<128xi32> -> i32
         %a39_st = view.load %l39a_v[%sh_i] : view<128xi32> -> i32
-        %_a0 = func.call @execute_6(%ast, %residual, %metadata, %origins, %state, %tokens, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-        scf.if %drafting {
-          func.call @run_streamed_moe(%source, %p38_e, %me_st, %ep_nc_e, %k38g_e, %k38u_e, %k38d_e, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-          %_a2 = func.call @execute_5(%a38_st, %residual, %metadata, %origins, %state, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-        }
-        func.call @run_streamed_moe(%source, %p39_e, %me_st, %ep_nc_e, %k39g_e, %k39u_e, %k39d_e, %xbuf, %moe_req, %moe_meta, %moe_gi, %moe_ui, %moe_di) : (i32, i32, i32, i32, buffer, buffer, buffer, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>)
-        %done_a = func.call @execute_4(%a39_st, %residual, %metadata, %outputs, %xbuf) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+        %done_a = func.call @execute_6(%ast, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
         %sc64 = scalar.extui %span_count : i32 to i64
         %w4 = scalar.constant 4 : i64
         %len = scalar.muli %sc64, %w4 : i64

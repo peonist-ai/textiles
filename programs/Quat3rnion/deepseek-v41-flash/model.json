@@ -2,7 +2,7 @@
   "schema_version": 1,
   "model": {
     "id": "Quat3rnion/deepseek-v41-flash",
-    "name": "DeepSeek-V4.1-Flash-1214 (VQ13-INT8 + VQ12 + DSpark)"
+    "name": "DeepSeek-V4.1-Flash-1214 (SelfSynth-V4 + W4-N16K16 + DSpark)"
   },
   "origins": {
     "checkpoint": {
@@ -12,8 +12,8 @@
     },
     "prepared": {
       "kind": "hf",
-      "repository": "Quat3rnion/DeepSeek-V4.1-Flash-1214-VQ13-VQ12-Halogen-Loom",
-      "revision": "097d2b452de0ffdaf431de56e8b259b93042f43a"
+      "repository": "Quat3rnion/DeepSeek-V4.1-Flash-1214-SelfSynth-Halogen-Loom",
+      "revision": "a5dd142ff2147f9f6be6c46712a6d1ba30030b89"
     }
   },
   "services": {
@@ -37,14 +37,6 @@
         "program/service.loom"
       ],
       "libraries": [
-        "motif/moe_route_sort.loom",
-        "motif/engram.loom",
-        "motif/compact_logits.loom",
-        "motif/vq13.loom",
-        "motif/vq12.loom",
-        "motif/q4_k.loom",
-        "motif/mhc4.loom",
-        "motif/moe_reduce.loom",
         "program/llm.loom",
         "program/engram.loom"
       ]
@@ -74,31 +66,31 @@
                   "format": "safetensors"
                 },
                 {
-                  "path": "parameter/routed_1mad13_00_06.safetensors",
-                  "format": "safetensors"
-                },
-                {
-                  "path": "parameter/routed_1mad13_07_13.safetensors",
-                  "format": "safetensors"
-                },
-                {
-                  "path": "parameter/routed_vq12_14_26.safetensors",
-                  "format": "safetensors"
-                },
-                {
-                  "path": "parameter/routed_vq12_27_39.safetensors",
-                  "format": "safetensors"
-                },
-                {
-                  "path": "parameter/mtp.safetensors",
-                  "format": "safetensors"
-                },
-                {
                   "path": "parameter/engram_1.safetensors",
                   "format": "safetensors"
                 },
                 {
                   "path": "parameter/engram_14.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_selfsynth_00_09.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_selfsynth_10_19.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_selfsynth_20_29.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/routed_selfsynth_30_39.safetensors",
+                  "format": "safetensors"
+                },
+                {
+                  "path": "parameter/mtp_dspark_merged.safetensors",
                   "format": "safetensors"
                 }
               ]
