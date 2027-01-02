@@ -1,0 +1,18 @@
+      $values = scf.for %i = [%c0 to %c$steps step %c1](%ah = %z1 : vector<1xi32>, %al = %z1 : vector<1xi32>) -> (vector<1xi32>, vector<1xi32>) unroll {
+        %ks = index.add %ks_start, %i : index
+        %ks_b = index.assume %ks [lt(%ks, %ksteps)] : index
+        %w2 = vector.load %vwq[%eid, %tile, %kg, %ks_b, %row16, %c0] : view<512x[%n16]x[%nkg]x[%ksteps]x16x2xi32> -> vector<2xi32>
+        %xh2 = vector.load %vxh[%xrow, %kg, %ks_b, %c0] : view<[%xr]x[%nkg]x[%ksteps]x2xi32> -> vector<2xi32>
+        %xl2 = vector.load %vxl[%xrow, %kg, %ks_b, %c0] : view<[%xr]x[%nkg]x[%ksteps]x2xi32> -> vector<2xi32>
+        %w0v = vector.slice %w2[0] : vector<2xi32> -> vector<1xi32>
+        %w1v = vector.slice %w2[1] : vector<2xi32> -> vector<1xi32>
+        %x0hv = vector.slice %xh2[0] : vector<2xi32> -> vector<1xi32>
+        %x1hv = vector.slice %xh2[1] : vector<2xi32> -> vector<1xi32>
+        %x0lv = vector.slice %xl2[0] : vector<2xi32> -> vector<1xi32>
+        %x1lv = vector.slice %xl2[1] : vector<2xi32> -> vector<1xi32>
+        %ah1 = vector.dot8i4<s4s4> %w0v, %x0hv, %ah : vector<1xi32>
+        %ah2 = vector.dot8i4<s4s4> %w1v, %x1hv, %ah1 : vector<1xi32>
+        %al1 = vector.dot8i4<s4s4> %w0v, %x0lv, %al : vector<1xi32>
+        %al2 = vector.dot8i4<s4s4> %w1v, %x1lv, %al1 : vector<1xi32>
+        scf.yield %ah2, %al2 : vector<1xi32>, vector<1xi32>
+      }

@@ -3,8 +3,8 @@
   "hardware": ["AMD Strix Halo", "gfx1151"],
   "charts": {
     "decode-c1": {
-      "title": "From 13.45 to 29.61 tokens per second",
-      "subtitle": "W4-N16K16, L20..23 dedup, fused kernels, dynamic t4 verify, DSpark gating, and 536 MB W4/FP8 DFlash2 lifted C=1 prose 2.20x (39.3 tok/s code).",
+      "title": "Dyluhn scores 39.41 tokens per second over 20 passes",
+      "subtitle": "Weighted BetterBench decode on a 70 W Z13 with seven proposals. The earlier five-pass run scored 41.52 tok/s.",
       "metric": "Single-stream decode",
       "unit": "tokens per second",
       "milestones": [
@@ -13,19 +13,21 @@
         {"value": 19.77, "date": "2026-12-31", "author": "Quat3rnion", "label": "Wave32 QSA + 64b W4 GEMV", "stage": "W4-N16K16"},
         {"value": 25.08, "date": "2026-12-31", "author": "Quat3rnion", "label": "L20..23 dedup + 5 fusions", "stage": "W4-N16K16 dedup"},
         {"value": 27.03, "date": "2026-12-31", "author": "Quat3rnion", "label": "BF16 DFlash2 + t4 (d=3)", "stage": "DFlash2 BF16"},
-        {"value": 29.61, "date": "2026-12-31", "pr": 70, "author": "Quat3rnion", "label": "DSpark + W4/FP8 DFlash2 (d=3)", "stage": "DSpark + W4/FP8"}
+        {"value": 29.61, "date": "2026-12-31", "pr": 70, "author": "Quat3rnion", "label": "DSpark + W4/FP8 DFlash2 (d=3)", "stage": "DSpark + W4/FP8"},
+        {"value": 37.45, "date": "2027-01-01", "pr": 73, "author": "jaberrio", "label": "FP8 + W4 verification, draft ranking", "stage": "Z13 70 W, weighted quick"},
+        {"value": 39.41, "date": "2027-01-02", "pr": 73, "author": "jaberrio", "label": "Optional Dyluhn DFlash2", "stage": "Z13 70 W, 20 passes"}
       ],
       "callouts": [
-        {"title": "66.90 GB resident, 39.3 tok/s code", "text": "L24..31 dedup (-10.73 GB), 536 MB W4/FP8 DFlash2 (-670 MB), and DSpark gating hit 39.30 code, 32.07 math, and 29.61 prose.", "width": 440}
+        {"title": "Reasoning counts toward throughput", "text": "All 160 requests returned tokens. On 104 requests, generation reached the token limit during reasoning.", "width": 440}
       ],
       "footer": [
-        "Single-stream verify-suite dense prose decode (256 tokens, T=0) on Frame (gfx1151, 100 W PPT, stock 110 GB pool, HALOGEN_KV_SLOTS=4).",
-        "github.com/peonist-ai/textiles   /   DSpark + W4/FP8 DFlash2 (d=3) verified on Halogen 0.27.1 (39.30 tok/s Python coding)"
+        "Through #70, dense prose (256 tokens, T=0) on Frame at 100 W. #73 uses a ROG Flow Z13 at 70 W.",
+        "#73 used high reasoning and four slots. The default ran five passes per category and Dyluhn ran 20."
       ]
     },
     "decode": {
-      "title": "From 23.15 to 48.41 tokens per second",
-      "subtitle": "Four-session aggregate decode climbed 2.09x via W4-N16K16, L20..23 dedup, fused kernels, dynamic t4 verify, and 5-tier prefill.",
+      "title": "The default drafter reached 61.11 tok/s on short requests",
+      "subtitle": "On the same Z13, aggregate decode rose from 57.24 to 61.11 tok/s over three synchronized groups.",
       "metric": "Aggregate decode",
       "unit": "tokens per second",
       "milestones": [
@@ -34,19 +36,20 @@
         {"value": 34.81, "date": "2026-12-31", "author": "Quat3rnion", "label": "Wave32 QSA + 64b W4 GEMV", "stage": "4 sessions (W4-N16K16)"},
         {"value": 40.61, "date": "2026-12-31", "author": "Quat3rnion", "label": "L20..23 dedup + 5 fusions", "stage": "4 sessions (dedup)"},
         {"value": 44.41, "date": "2026-12-31", "pr": 70, "author": "Quat3rnion", "label": "DSpark + W4/FP8 DFlash2 (d=3)", "stage": "4 sessions (DSpark d=3)"},
-        {"value": 48.41, "date": "2027-01-01", "pr": 71, "author": "Quat3rnion", "label": "5-tier prefill + StrideKV s=4", "stage": "4 sessions (4K + StrideKV)"}
+        {"value": 48.41, "date": "2027-01-01", "pr": 71, "author": "Quat3rnion", "label": "5-tier prefill + StrideKV s=4", "stage": "4 sessions (4K + StrideKV)"},
+        {"value": 61.11, "date": "2027-01-01", "pr": 73, "author": "jaberrio", "label": "W4 and FP8 verification", "stage": "Z13 70 W, four clients"}
       ],
       "callouts": [
-        {"title": "Stock 4-slot serving (+42 GB free)", "text": "4 concurrent streams (768 tokens, 0 errors, full 248,320 vocab) at 48.41 tok/s on Halogen 0.27.1 (+109.1% vs launch).", "width": 440}
+        {"title": "Separate Dyluhn throughput test", "text": "BetterBench measured 42.49 tok/s across 48 requests including prefill. The chart uses short decode-only trials.", "width": 440}
       ],
       "footer": [
-        "4-client concurrent decode (4 x 192 = 768 total tokens) on Frame (gfx1151, 100 W PPT, stock 110 GB pool, HALOGEN_KV_SLOTS=4).",
-        "github.com/peonist-ai/textiles   /   +109.1% aggregate decode vs initial DualPerm-4b + all-FP8 port"
+        "Through #71, four clients with 192 tokens each on Frame at 100 W. #73 uses a ROG Flow Z13 at 70 W.",
+        "#73 uses up to 80 tokens per client, median aggregate decode after first tokens, Halogen 0.27.1."
       ]
     },
     "prefill": {
-      "title": "6.89x faster 32K prefill (1,032 tok/s)",
-      "subtitle": "WMMA QSA, Chunked WY GDN, Fused mHC4, BM=64 MoE + 4K chunks, and StrideKV s=4 lifted 32K cold prefill from 150 to 1,032 tok/s.",
+      "title": "The default drafter reached 1,807 tok/s on cold 32K prefill",
+      "subtitle": "On a 70 W ROG Flow Z13, fused kernels and overlapping PLE reads raised throughput from 1,019 to 1,807 tok/s on matched prompts.",
       "metric": "Prefill at 32K",
       "unit": "tokens per second",
       "milestones": [
@@ -54,14 +57,15 @@
         {"value": 165.57, "date": "2026-12-31", "author": "Quat3rnion", "label": "W4-N16K16 + W4A4/W4A8", "stage": "W4-N16K16"},
         {"value": 452.07, "date": "2026-12-31", "author": "Quat3rnion", "label": "Wave32 QSA + BF16 WMMA", "stage": "W4-N16K16"},
         {"value": 498.51, "date": "2026-12-31", "pr": 70, "author": "Quat3rnion", "label": "Dedup + fusions + W4/FP8 DFlash2", "stage": "W4-N16K16 + DFlash2"},
-        {"value": 1032.2, "date": "2027-01-01", "pr": 71, "author": "Quat3rnion", "label": "5-tier prefill + StrideKV s=4", "stage": "4K chunks + StrideKV"}
+        {"value": 1032.2, "date": "2027-01-01", "pr": 71, "author": "Quat3rnion", "label": "5-tier prefill + StrideKV s=4", "stage": "4K chunks + StrideKV"},
+        {"value": 1807.1, "date": "2027-01-01", "pr": 73, "author": "jaberrio", "label": "32K chunks + PLE overlap", "stage": "Z13 70 W, 32K chunks"}
       ],
       "callouts": [
-        {"title": "1,040 tok/s at 16K, 1,032 at 32K", "text": "Cold prefill hits 945.4 (4K), 960.4 (8K), 1,039.7 (16K), and 1,032.2 tok/s (32K, 42,607 tok; 41.6s vs 85.5s) with 4/4 needles.", "width": 440}
+        {"title": "Dyluhn on the same three prompts", "text": "The seven-proposal profile processed 1,791.3 tok/s with an average of 18.46 seconds to first text.", "width": 440}
       ],
       "footer": [
-        "Cold uncached 32K-target needle prompt (42,607 tokens, OBSIDIAN-3298 exact) on Frame (gfx1151, 100 W PPT, stock 110 GB pool).",
-        "github.com/peonist-ai/textiles   /   Verified on Halogen 0.27.1; top-1 92.74%, top-5 99.52%, dPPL -0.443% vs 56L BF16"
+        "#71 used a 42,607-token needle prompt on Frame at 100 W. The latest stage uses a 70 W ROG Flow Z13.",
+        "#73 on Halogen 0.27.1, four slots, 32,945 to 33,009 uncached tokens, pooled engine time."
       ]
     }
   }

@@ -51,9 +51,9 @@ kernel.def target(@agnes_samp_w32) export("agnes_gather_last") @agnes_gather_las
   %c1 = index.constant 1 : index
   %th = index.constant 256 : index
   kernel.launch.config workgroups(%c10, %S, %c1) workgroup_size(%th, %c1, %c1) : index
-} launch(%T_a: index, %S_a: index, %meta: buffer, %h_in: buffer, %h_out: buffer) {
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
-  %S = index.assume %S_a [range(%S_a, 1, 4096)] : index
+} launch(%T_a: index, %S_a: index, %meta: buffer, %h_in: buffer, %h_out: buffer, %short: i1) {
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
+  %S = index.assume %S_a [range(%S_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %o16 = index.constant 16 : offset
   %c256 = index.constant 256 : index
@@ -73,20 +73,162 @@ kernel.def target(@agnes_samp_w32) export("agnes_gather_last") @agnes_gather_las
   %live = scalar.cmpi ult, %si32, %cnt : i32
   %zf = scalar.constant 0.0 : f32
   %val = scf.if %live -> (f32) {
+    %from = scf.if %short -> (index) {
+      scf.yield %s : index
+    } else {
     %len = view.load %plan[%s, 0] : view<[%S]x9xi32> -> i32
     %beg = view.load %plan[%s, 4] : view<[%S]x9xi32> -> i32
     %c1_32 = scalar.constant 1 : i32
     %end = scalar.addi %beg, %len : i32
     %last32 = scalar.subi %end, %c1_32 : i32
-    %last_b = scalar.assume %last32 [range(%last32, 0, 4095)] : i32
+    %last_b = scalar.assume %last32 [range(%last32, 0, 32767)] : i32
     %last_i = index.cast %last_b : i32 to index
-    %last = index.assume %last_i [lt(%last_i, %T)] : index
+      scf.yield %last_i : index
+    }
+    %last = index.assume %from [lt(%from, %T)] : index
     %v = view.load %hv[%last, %d] : view<[%T]x2560xf32> -> f32
     scf.yield %v : f32
   } else {
     scf.yield %zf : f32
   }
   view.store %val, %ov[%s, %d] : f32, view<[%S]x2560xf32>
+  kernel.return
+}
+
+// Only sampled positions need output projection, FFN and final mixing.
+kernel.def target(@agnes_samp_w32) export("agnes_last_pack") @agnes_last_pack() {
+  %one = index.constant 1 : index
+  %w = index.constant 16 : index
+  %r = index.constant 64 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%w, %r, %one) workgroup_size(%th, %one, %one) : index
+} launch(%T_a: index, %S_a: index, %meta: buffer, %x4: buffer, %inj: buffer, %att: buffer, %tmp: buffer) {
+  %T = index.assume %T_a [range(%T_a, 1024, 32768)] : index
+  %S = index.assume %S_a [range(%S_a, 1, 64)] : index
+  %o0 = index.constant 0 : offset
+  %o16 = index.constant 16 : offset
+  %o1 = index.constant 2621440 : offset
+  %o2 = index.constant 4194304 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c10 = index.constant 10 : index
+  %c256 = index.constant 256 : index
+  %wg = kernel.workgroup.id<x> : index
+  %rr = kernel.workgroup.id<y> : index
+  %r = index.assume %rr [range(%rr, 0, 63)] : index
+  %tid = kernel.workitem.id<x> : index
+  %x = buffer.view %x4[%o0] : buffer -> view<[%T]x2560x4xf32>
+  %a = buffer.view %att[%o0] : buffer -> view<[%T]x1536x4xf32>
+  %v = buffer.view %inj[%o0] : buffer -> view<[%T]x4xf32>
+  %tx = buffer.view %tmp[%o0] : buffer -> view<64x2560x4xf32>
+  %ta = buffer.view %tmp[%o1] : buffer -> view<64x1536x4xf32>
+  %tv = buffer.view %tmp[%o2] : buffer -> view<64x4xf32>
+  %hdr = buffer.view %meta[%o0] : buffer -> view<4xi32>
+  %plan = buffer.view %meta[%o16] : buffer -> view<[%S]x9xi32>
+  %cnt = view.load %hdr[0] : view<4xi32> -> i32
+  %ri = index.cast %r : index to i32
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %live = scalar.cmpi ult, %ri, %cnt : i32
+  %any = scalar.cmpi ugt, %cnt, %zero : i32
+  %si = scf.select %live, %r, %c0 : index
+  %s = index.assume %si [lt(%si, %S)] : index
+  %ti = scf.if %any -> (index) {
+    %len = view.load %plan[%s, 0] : view<[%S]x9xi32> -> i32
+    %beg = view.load %plan[%s, 4] : view<[%S]x9xi32> -> i32
+    %end = scalar.addi %beg, %len : i32
+    %last32 = scalar.subi %end, %one : i32
+    %last_b = scalar.assume %last32 [range(%last32, 0, 32767)] : i32
+    %last_i = index.cast %last_b : i32 to index
+    scf.yield %last_i : index
+  } else {
+    scf.yield %c0 : index
+  }
+  %t = index.assume %ti [lt(%ti, %T)] : index
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %first = index.cmp ult, %wg, %c10 : index
+  scf.if %first {
+    %xrow = index.madd %wg, %c256, %tid : index
+    %d = index.assume %xrow [range(%xrow, 0, 2559)] : index
+    %y = scf.if %any -> (vector<4xf32>) {
+      %value = vector.load %x[%t, %d, %c0] : view<[%T]x2560x4xf32> -> vector<4xf32>
+      scf.yield %value : vector<4xf32>
+    } else {
+      scf.yield %zero4 : vector<4xf32>
+    }
+    vector.store %y, %tx[%r, %d, %c0] : vector<4xf32>, view<64x2560x4xf32>
+  } else {
+    %ix = index.sub %wg, %c10 : index
+    %arow = index.madd %ix, %c256, %tid : index
+    %d = index.assume %arow [range(%arow, 0, 1535)] : index
+    %y = scf.if %any -> (vector<4xf32>) {
+      %value = vector.load %a[%t, %d, %c0] : view<[%T]x1536x4xf32> -> vector<4xf32>
+      scf.yield %value : vector<4xf32>
+    } else {
+      scf.yield %zero4 : vector<4xf32>
+    }
+    vector.store %y, %ta[%r, %d, %c0] : vector<4xf32>, view<64x1536x4xf32>
+  }
+  %linear = index.madd %wg, %c256, %tid : index
+  %lead = index.cmp eq, %linear, %c0 : index
+  scf.if %lead {
+    %y = scf.if %any -> (vector<4xf32>) {
+      %value = vector.load %v[%t, %c0] : view<[%T]x4xf32> -> vector<4xf32>
+      scf.yield %value : vector<4xf32>
+    } else {
+      scf.yield %zero4 : vector<4xf32>
+    }
+    vector.store %y, %tv[%r, %c0] : vector<4xf32>, view<64x4xf32>
+  }
+  kernel.return
+}
+kernel.def target(@agnes_samp_w32) export("agnes_last_restore") @agnes_last_restore() {
+  %one = index.constant 1 : index
+  %w = index.constant 16 : index
+  %r = index.constant 64 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%w, %r, %one) workgroup_size(%th, %one, %one) : index
+} launch(%T_a: index, %S_a: index, %meta: buffer, %x4: buffer, %inj: buffer, %att: buffer, %tmp: buffer) {
+  %T = index.assume %T_a [range(%T_a, 1024, 32768)] : index
+  %S = index.assume %S_a [range(%S_a, 1, 64)] : index
+  %o0 = index.constant 0 : offset
+  %o16 = index.constant 16 : offset
+  %o1 = index.constant 2621440 : offset
+  %o2 = index.constant 4194304 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c10 = index.constant 10 : index
+  %c256 = index.constant 256 : index
+  %wg = kernel.workgroup.id<x> : index
+  %rr = kernel.workgroup.id<y> : index
+  %r = index.assume %rr [range(%rr, 0, 63)] : index
+  %tid = kernel.workitem.id<x> : index
+  %x = buffer.view %x4[%o0] : buffer -> view<[%T]x2560x4xf32>
+  %a = buffer.view %att[%o0] : buffer -> view<[%T]x1536x4xf32>
+  %v = buffer.view %inj[%o0] : buffer -> view<[%T]x4xf32>
+  %tx = buffer.view %tmp[%o0] : buffer -> view<64x2560x4xf32>
+  %ta = buffer.view %tmp[%o1] : buffer -> view<64x1536x4xf32>
+  %tv = buffer.view %tmp[%o2] : buffer -> view<64x4xf32>
+  %t = index.assume %r [lt(%r, %T)] : index
+  %first = index.cmp ult, %wg, %c10 : index
+  scf.if %first {
+    %xrow = index.madd %wg, %c256, %tid : index
+    %d = index.assume %xrow [range(%xrow, 0, 2559)] : index
+    %y = vector.load %tx[%r, %d, %c0] : view<64x2560x4xf32> -> vector<4xf32>
+    vector.store %y, %x[%t, %d, %c0] : vector<4xf32>, view<[%T]x2560x4xf32>
+  } else {
+    %ix = index.sub %wg, %c10 : index
+    %arow = index.madd %ix, %c256, %tid : index
+    %d = index.assume %arow [range(%arow, 0, 1535)] : index
+    %y = vector.load %ta[%r, %d, %c0] : view<64x1536x4xf32> -> vector<4xf32>
+    vector.store %y, %a[%t, %d, %c0] : vector<4xf32>, view<[%T]x1536x4xf32>
+  }
+  %linear = index.madd %wg, %c256, %tid : index
+  %lead = index.cmp eq, %linear, %c0 : index
+  scf.if %lead {
+    %y = vector.load %tv[%r, %c0] : view<64x4xf32> -> vector<4xf32>
+    vector.store %y, %v[%t, %c0] : vector<4xf32>, view<[%T]x4xf32>
+  }
   kernel.return
 }
 
@@ -97,7 +239,7 @@ kernel.def target(@agnes_samp_w32) export("agnes_chunk_max_248320") @agnes_chunk
   %th = index.constant 256 : index
   kernel.launch.config workgroups(%c970, %S, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%S_a: index, %meta: buffer, %logits: buffer, %partials: buffer) {
-  %S = index.assume %S_a [range(%S_a, 1, 4096)] : index
+  %S = index.assume %S_a [range(%S_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c256 = index.constant 256 : index
@@ -137,7 +279,7 @@ kernel.def target(@agnes_samp_w32) export("agnes_sample_spans") @agnes_sample_sp
   %th = index.constant 256 : index
   kernel.launch.config workgroups(%S, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%S_a: index, %meta: buffer, %logits: buffer, %partials: buffer, %outputs: buffer) {
-  %S = index.assume %S_a [range(%S_a, 1, 4096)] : index
+  %S = index.assume %S_a [range(%S_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %o16 = index.constant 16 : offset
   %c0 = index.constant 0 : index
@@ -372,6 +514,96 @@ kernel.def target(@agnes_samp_w32) export("agnes_sample_spans") @agnes_sample_sp
     scf.if %leader {
       view.store %drawn, %ov[%s] : i32, view<[%S]xi32>
     }
+  }
+  kernel.return
+}
+
+kernel.def target(@agnes_samp_w32) export("agnes_head_bind") @agnes_head_bind() {
+  %one = index.constant 1 : index
+  %th = index.constant 256 : index
+  %blocks = index.constant 16 : index
+  kernel.launch.config workgroups(%blocks, %one, %one) workgroup_size(%th, %one, %one) : index
+} launch(%S_arg: index, %start_arg: index, %meta: buffer, %tile: buffer) {
+  %S = index.assume %S_arg [range(%S_arg, 4097, 32768)] : index
+  %start = index.assume %start_arg [range(%start_arg, 4096, 28672)] : index
+  %off = index.constant 0 : offset
+  %plan_at = index.constant 16 : offset
+  %th = index.constant 256 : index
+  %n = index.constant 4096 : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %nine = index.constant 9 : index
+  %ix = kernel.workitem.id<x> : index
+  %block = kernel.workgroup.id<x> : index
+  %tid = index.madd %block, %th, %ix : index
+  %small = index.assume %tid [range(%tid, 0, 4095)] : index
+  %hdr = buffer.view %meta[%off] : buffer -> view<4xi32>
+  %cnt = view.load %hdr[0] : view<4xi32> -> i32
+  %base = index.cast %start : index to i32
+  %nd = scalar.subi %cnt, %base : i32
+  %z = scalar.constant 0 : i32
+  %limit = scalar.constant 4096 : i32
+  %pos = scalar.maxsi %z, %nd : i32
+  %active = scalar.minsi %limit, %pos : i32
+  %ord = index.cast %small : index to i32
+  %live = scalar.cmpi ult, %ord, %active : i32
+  %tile_header = buffer.view %tile[%off] : buffer -> view<4xi32>
+  %writer = index.cmp eq, %tid, %zero : index
+  scf.if %writer {
+    view.store %active, %tile_header[0] : i32, view<4xi32>
+    view.store %z, %tile_header[1] : i32, view<4xi32>
+    view.store %z, %tile_header[2] : i32, view<4xi32>
+    view.store %z, %tile_header[3] : i32, view<4xi32>
+  }
+  scf.if %live {
+    %global = index.add %start, %small : index
+    %row = index.assume %global [lt(%global, %S)] : index
+    %real = buffer.view %meta[%plan_at] : buffer -> view<[%S]x9xi32>
+    %rows = buffer.view %tile[%plan_at] : buffer -> view<4096x9xi32>
+    scf.for %i = [%zero to %nine step %one] unroll {
+      %word = view.load %real[%row, %i] : view<[%S]x9xi32> -> i32
+      view.store %word, %rows[%small, %i] : i32, view<4096x9xi32>
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@agnes_samp_w32) export("agnes_head_store") @agnes_head_store() {
+  %one = index.constant 1 : index
+  %th = index.constant 256 : index
+  %blocks = index.constant 16 : index
+  kernel.launch.config workgroups(%blocks, %one, %one) workgroup_size(%th, %one, %one) : index
+} launch(%S_arg: index, %start_arg: index, %meta: buffer, %tile: buffer, %outputs: buffer) {
+  %S = index.assume %S_arg [range(%S_arg, 4097, 32768)] : index
+  %start = index.assume %start_arg [range(%start_arg, 4096, 28672)] : index
+  %off = index.constant 0 : offset
+  %plan_at = index.constant 16 : offset
+  %th = index.constant 256 : index
+  %n = index.constant 4096 : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %nine = index.constant 9 : index
+  %ix = kernel.workitem.id<x> : index
+  %block = kernel.workgroup.id<x> : index
+  %tid = index.madd %block, %th, %ix : index
+  %small = index.assume %tid [range(%tid, 0, 4095)] : index
+  %hdr = buffer.view %meta[%off] : buffer -> view<4xi32>
+  %cnt = view.load %hdr[0] : view<4xi32> -> i32
+  %base = index.cast %start : index to i32
+  %nd = scalar.subi %cnt, %base : i32
+  %z = scalar.constant 0 : i32
+  %limit = scalar.constant 4096 : i32
+  %pos = scalar.maxsi %z, %nd : i32
+  %active = scalar.minsi %limit, %pos : i32
+  %ord = index.cast %small : index to i32
+  %live = scalar.cmpi ult, %ord, %active : i32
+  scf.if %live {
+    %global = index.add %start, %small : index
+    %row = index.assume %global [lt(%global, %S)] : index
+    %src = buffer.view %tile[%off] : buffer -> view<4096xi32>
+    %out = buffer.view %outputs[%off] : buffer -> view<[%S]xi32>
+    %id = view.load %src[%small] : view<4096xi32> -> i32
+    view.store %id, %out[%row] : i32, view<[%S]xi32>
   }
   kernel.return
 }

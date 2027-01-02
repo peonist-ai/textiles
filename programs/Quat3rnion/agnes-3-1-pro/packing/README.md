@@ -26,6 +26,28 @@ python3 packing/gen_llm.py                    # default: --dflash-format w4 (536
 # python3 packing/gen_llm.py --dflash-format bf16
 ```
 
+## Optional Dyluhn drafter
+
+Run from this revision of the Agnes package with Python 3.11+, NumPy, PyTorch, safetensors and the `hf` CLI. The script verifies [Dyluhn's pinned BF16 checkpoint](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2/tree/192efa07c2bf435f97929196131a57e446f7c0c6) by SHA-256 and packs it on CPU. For offline use add `--checkpoint /path/to/model.safetensors`.
+
+```bash
+python3 packing/prepare_dyluhn.py --parameters /path/to/agnes/parameter --out /path/to/agnes-dyluhn
+```
+
+Choose a new directory on the same filesystem as the pinned prepared weights. The two packages share 15 read-only target and vision files via hard links. The new package has its own 536 MB drafter, generated graph and `draft_depth=7`. With an installed package you can omit `--parameters`.
+
+Point Halogen 0.27.1 at the new directory. This example uses four slots and no persistent cache. If you enable disk caching, give each package a separate cache directory.
+
+```bash
+podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups \
+  --security-opt seccomp=unconfined -p 127.0.0.1:8731:8731 \
+  -v /path/to/agnes-dyluhn:/models/package:ro -e HALOGEN_CHECKPOINT=/models/package \
+  -e HALOGEN_LOOM_MODE=native -e HALOGEN_LOOM_PRESET=chat -e HALOGEN_KV_SLOTS=4 \
+  -e HALOGEN_API_PORT=8731 ghcr.io/peonist-ai/halogen-flash-server:0.27.1
+```
+
+Check `/health` for `loom.draft_depth=7`. Switch back by mounting the original package. Its default graph, three-proposal policy and draft weights stay intact.
+
 ## Repacking Weights from Upstream Checkpoints
 
 1. Download `Agnes-AI/Agnes-3.1-Pro` at pinned revision `dee00f89ec797912d6edc350e737b75887aa23d1` and `incoai/Qwen3.8-Flash-Next-DFlash2` at pinned revision `99c1a314258760758f7a3a0a40172da1029d7289`.
@@ -50,8 +72,7 @@ python3 packing/pack_agnes.py \
 ```bash
 python3 packing/pack_dflash.py \
   --src /path/to/dflash2/model.safetensors \
-  --out /path/to/agnes-3.1-pro-prepared/parameter/dflash.safetensors \
-  --format w4
+  --out /path/to/agnes-3.1-pro-prepared/parameter/dflash.safetensors
 ```
 
 5. Pack the lossless BF16/F32 Qwen3.8 vision projector (`865.51 MiB`, 334 tensors) from `Agnes-AI/Agnes-3.1-Pro` (default) or optionally from `peonist-ai/halogen-qwen3.8-flash-next/qwen38-flash-next-vision.hgn`:

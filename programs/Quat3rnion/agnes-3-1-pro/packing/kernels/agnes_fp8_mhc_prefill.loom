@@ -14,32 +14,15 @@ amdgpu.target<gfx11-generic> @agnes_fp8_pf_w32 {subgroup_size = 32}
 // Direct packed i16/f16 E4M3FN -> FP16 dequant + block scale (8 weights at once, zero F32 round-trip!).
 // Exact for all normal (mag >= 8) and subnormal (mag < 8) E4M3FN values.
 func.def inline @agnes_e4m3_unpack8_f16(%b8: vector<8xi8>, %sh: f16) -> (vector<8xf16>) {
-  %u16 = vector.extui %b8 : vector<8xi8> to vector<8xi16>
-  %m127 = vector.splati 127 : vector<8xi16>
-  %m128 = vector.splati 128 : vector<8xi16>
+  %u16 = vector.extsi %b8 : vector<8xi8> to vector<8xi16>
   %s7 = vector.splati 7 : vector<8xi16>
-  %s8 = vector.splati 8 : vector<8xi16>
-  %bias = vector.splati 8192 : vector<8xi16>
-  %c8 = vector.splati 8 : vector<8xi16>
-  %s15 = vector.splati 15 : vector<8xi16>
-  %mag = vector.andi %u16, %m127 : vector<8xi16>
-  %sgn_b = vector.andi %u16, %m128 : vector<8xi16>
-  %sgn = vector.shli %sgn_b, %s8 : vector<8xi16>
-  %mag_sh = vector.shli %mag, %s7 : vector<8xi16>
-  %norm_bits = vector.addi %mag_sh, %bias : vector<8xi16>
-  %norm_h = vector.bitcast %norm_bits : vector<8xi16> to vector<8xf16>
-  %two = vector.splatf 2.0 : vector<8xf16>
-  %neg_off = vector.splatf -0.015625 : vector<8xf16>
-  %sub_h = vector.fmaf %norm_h, %two, %neg_off : vector<8xf16>
-  %sub_bits = vector.bitcast %sub_h : vector<8xf16> to vector<8xi16>
-  %diff = vector.subi %mag, %c8 : vector<8xi16>
-  %mask = vector.shrsi %diff, %s15 : vector<8xi16>
-  %xr = vector.xori %norm_bits, %sub_bits : vector<8xi16>
-  %masked = vector.andi %xr, %mask : vector<8xi16>
-  %mag_bits = vector.xori %norm_bits, %masked : vector<8xi16>
-  %res_bits = vector.ori %mag_bits, %sgn : vector<8xi16>
-  %res_h = vector.bitcast %res_bits : vector<8xi16> to vector<8xf16>
-  %sv = vector.splat %sh : vector<8xf16>
+  %magmask = vector.splati 383 : vector<8xi16>
+  %mag = vector.andi %u16, %magmask : vector<8xi16>
+  %bits = vector.shli %mag, %s7 : vector<8xi16>
+  %res_h = vector.bitcast %bits : vector<8xi16> to vector<8xf16>
+  %p = scalar.constant 256.0 : f16
+  %scaled = scalar.mulf %sh, %p : f16
+  %sv = vector.splat %scaled : vector<8xf16>
   %out_h = vector.mulf %res_h, %sv : vector<8xf16>
   func.return %out_h : vector<8xf16>
 }
@@ -56,7 +39,7 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_fp8_blk64_wmma_fast") @agnes_
   %x, %codes, %scales, %out = buffer.assume.noalias %x_b, %codes_b, %scales_b, %out_b : buffer, buffer, buffer, buffer
   %M = index.assume %M_a [range(%M_a, 128, 262144), multiple_of(%M_a, 128)] : index
   %K = index.assume %K_a [range(%K_a, 64, 32768), multiple_of(%K_a, 64)] : index
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -227,7 +210,7 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_norm_4x2560_f16") @agnes_h
   kernel.launch.config workgroups(%T, %c4, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%T_a: index, %h_b: buffer, %w_b: buffer, %out_b: buffer) {
   %h, %w, %out = buffer.assume.noalias %h_b, %w_b, %out_b : buffer, buffer, buffer
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c128 = index.constant 128 : index
@@ -245,7 +228,15 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_norm_4x2560_f16") @agnes_h
 
     %hv = buffer.view %h[%o0] : buffer -> view<[%T]x4x640x4xf32>
     %wv = buffer.view %w[%o0] : buffer -> view<4x640x4xf32>
-    %ov = buffer.view %out[%o0] : buffer -> view<[%T]x4x640x4xf16>
+    %lrstep = index.constant 8 : index
+    %lrpad = index.constant 7 : index
+    %lfour = index.constant 4 : index
+    %lt = index.add %T, %lrpad : index
+    %ltc = index.div %lt, %lrstep : index
+    %ltile = index.div %t, %lrstep : index
+    %ltb = index.assume %ltile [lt(%ltile, %ltc)] : index
+    %lrow = index.rem %t, %lrstep : index
+    %ov = buffer.view %out[%o0] : buffer -> view<[%ltc]x4x160x8x4x4xf16>
 
     %i1 = index.add %tid, %c128 : index
     %i2 = index.add %tid, %c256 : index
@@ -298,249 +289,255 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_norm_4x2560_f16") @agnes_h
     %o2_h = vector.fptrunc %o2_f : vector<4xf32> to vector<4xf16>
     %o3_h = vector.fptrunc %o3_f : vector<4xf32> to vector<4xf16>
     %o4_h = vector.fptrunc %o4_f : vector<4xf32> to vector<4xf16>
-    vector.store %o0_h, %ov[%t, %s, %tid, %c0] : vector<4xf16>, view<[%T]x4x640x4xf16>
-    vector.store %o1_h, %ov[%t, %s, %i1, %c0] : vector<4xf16>, view<[%T]x4x640x4xf16>
-    vector.store %o2_h, %ov[%t, %s, %i2, %c0] : vector<4xf16>, view<[%T]x4x640x4xf16>
-    vector.store %o3_h, %ov[%t, %s, %i3, %c0] : vector<4xf16>, view<[%T]x4x640x4xf16>
-    vector.store %o4_h, %ov[%t, %s, %i4, %c0] : vector<4xf16>, view<[%T]x4x640x4xf16>
+    %lcol0 = index.div %tid, %lfour : index
+    %lsub0 = index.rem %tid, %lfour : index
+    vector.store %o0_h, %ov[%ltb, %s, %lcol0, %lrow, %lsub0, %c0] : vector<4xf16>, view<[%ltc]x4x160x8x4x4xf16>
+    %lcol1 = index.div %i1, %lfour : index
+    %lsub1 = index.rem %i1, %lfour : index
+    vector.store %o1_h, %ov[%ltb, %s, %lcol1, %lrow, %lsub1, %c0] : vector<4xf16>, view<[%ltc]x4x160x8x4x4xf16>
+    %lcol2 = index.div %i2, %lfour : index
+    %lsub2 = index.rem %i2, %lfour : index
+    vector.store %o2_h, %ov[%ltb, %s, %lcol2, %lrow, %lsub2, %c0] : vector<4xf16>, view<[%ltc]x4x160x8x4x4xf16>
+    %lcol3 = index.div %i3, %lfour : index
+    %lsub3 = index.rem %i3, %lfour : index
+    vector.store %o3_h, %ov[%ltb, %s, %lcol3, %lrow, %lsub3, %c0] : vector<4xf16>, view<[%ltc]x4x160x8x4x4xf16>
+    %lcol4 = index.div %i4, %lfour : index
+    %lsub4 = index.rem %i4, %lfour : index
+    vector.store %o4_h, %ov[%ltb, %s, %lcol4, %lrow, %lsub4, %c0] : vector<4xf16>, view<[%ltc]x4x160x8x4x4xf16>
   }
   kernel.return
 }
 
 // ---- 3C. MALL-Shared Tiled mHC4 Down (320x10240 FP8 + SiLU/4) + Inject (4x10240 BF16) over hc_norm_f16! ----
 // Launch: workgroups = (6, ceil(T / 64), 1), wg_size = 128. (%do_inj=false skips wg_m==5 immediately!)
-kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_down_inj_wmma") @agnes_hc_down_inj_wmma(%T_t64: index) {
-  %c6 = index.constant 6 : index
-  %c1 = index.constant 1 : index
-  %th = index.constant 128 : index
-  kernel.launch.config workgroups(%c6, %T_t64, %c1) workgroup_size(%th, %c1, %c1) : index
-} launch(%T_a: index, %do_inj: i1, %hn_f16_b: buffer, %dn_c_b: buffer, %dn_s_b: buffer, %inj_w_b: buffer, %dn_out_b: buffer, %inj_out_b: buffer) {
-  %hn, %dn_c, %dn_s, %inj_w, %dn_out, %inj_out = buffer.assume.noalias %hn_f16_b, %dn_c_b, %dn_s_b, %inj_w_b, %dn_out_b, %inj_out_b : buffer, buffer, buffer, buffer, buffer, buffer
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_tile_inj") @agnes_tile_inj() {
+  %one = index.constant 1 : index
+  %mb = index.constant 4 : index
+  %kb = index.constant 40 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%kb, %mb, %one) workgroup_size(%th, %one, %one) : index
+} launch(%w: buffer, %out: buffer) {
   %o0 = index.constant 0 : offset
+  %start = index.constant 6553600 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %tid = kernel.workitem.id<x> : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %r = index.div %tid, %c16 : index
+  %c = index.rem %tid, %c16 : index
+  %row = index.madd %gy, %c16, %r : index
+  %in = index.cmp ult, %row, %c4 : index
+  %iw = buffer.view %w[%o0] : buffer -> view<4x40x16x16xbf16>
+  %ow = buffer.view %out[%start] : buffer -> view<4x40x16x16x16xf16>
+  %data = scf.if %in -> (vector<16xf16>) {
+    %idx = index.assume %row [range(%row, 0, 3)] : index
+    %bf = vector.load %iw[%idx, %gx, %c, %c0] : view<4x40x16x16xbf16> -> vector<16xbf16>
+    %fp = vector.extf %bf : vector<16xbf16> to vector<16xf32>
+    %h = vector.fptrunc %fp : vector<16xf32> to vector<16xf16>
+    scf.yield %h : vector<16xf16>
+  } else {
+    %z = vector.splatf 0.0 : vector<16xf16>
+    scf.yield %z : vector<16xf16>
+  }
+  vector.store %data, %ow[%gy, %gx, %c, %r, %c0] : vector<16xf16>, view<4x40x16x16x16xf16>
+  kernel.return
+}
+
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_down_inj_wmma") @agnes_hc_down_inj_wmma(%T_t64: index) {
+  %M_t128 = index.constant 7 : index
+  %c1 = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%M_t128, %T_t64, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%T_a: index, %do_inj: i1, %hn_b: buffer, %dn_c: buffer, %dn_s: buffer, %inj_w: buffer, %dn_o: buffer, %inj_o: buffer) {
+  %x, %codes, %out, %inj = buffer.assume.noalias %hn_b, %dn_c, %dn_o, %inj_o : buffer, buffer, buffer, buffer
+  %M = index.constant 336 : index
+  %K = index.constant 10240 : index
+  %m320 = index.constant 320 : index
+  %c5x = index.constant 5 : index
+  %q = scalar.constant 0.25 : f32
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
-  %c5 = index.constant 5 : index
   %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c48 = index.constant 48 : index
   %c64 = index.constant 64 : index
-  %c160 = index.constant 160 : index
-
-  %wg_m_r = kernel.workgroup.id<x> : index
-  %wg_m = index.assume %wg_m_r [range(%wg_m_r, 0, 5)] : index
-  %wg_t = kernel.workgroup.id<y> : index
-  %tb = index.mul %wg_t, %c64 : index
+  %c128 = index.constant 128 : index
+  %o0 = index.constant 0 : offset
   %tid_r = kernel.workitem.id<x> : index
-  %tid = index.assume %tid_r [range(%tid_r, 0, 127)] : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 63)] : index
   %wave = index.div %tid, %c32 : index
   %lane = index.rem %tid, %c32 : index
   %l16 = index.rem %lane, %c16 : index
   %lhalf = index.div %lane, %c16 : index
+  %wy = index.div %wave, %c1 : index
+  %wx = index.rem %wave, %c1 : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %kb = index.div %K, %c16 : index
+  %ax = index.add %T, %c15 : index
+  %nt = index.div %ax, %c16 : index
+  %nm = index.div %M, %c16 : index
+  %tile_row = index.constant 8 : index
+  %rows_in_16 = index.constant 2 : index
+  %tgroups = index.mul %nt, %rows_in_16 : index
+  %xv = buffer.view %x[%o0] : buffer -> view<[%tgroups]x[%kb]x8x16xf16>
+  %cv = buffer.view %codes[%o0] : buffer -> view<[%nm]x[%kb]x16x16xf16>
+  %ov = buffer.view %out[%o0] : buffer -> view<[%T]x320xf32>
+  %iv = buffer.view %inj[%o0] : buffer -> view<[%T]x4xf32>
+  %whole = index.cmp ult, %gx, %c5x : index
 
-  %hnv = buffer.view %hn[%o0] : buffer -> view<[%T]x160x8x8xf16>
-  %cv = buffer.view %dn_c[%o0] : buffer -> view<320x160x4x16xi8>
-  %sv = buffer.view %dn_s[%o0] : buffer -> view<320x160xf16>
-  %iwv = buffer.view %inj_w[%o0] : buffer -> view<4x160x16x4xbf16>
-  %dov = buffer.view %dn_out[%o0] : buffer -> view<[%T]x320xf32>
-  %iov = buffer.view %inj_out[%o0] : buffer -> view<[%T]x4xf32>
-
-  // LDS: sa[64, 72] f16 (9,216 B) + sb[64, 72] f16 (9,216 B) = 18,432 B (3 WGs/CU = 12 waves/CU!)
-  %sz = index.constant 9216 : offset
-  %sa_buf = buffer.alloca<workgroup> align(16) %sz : buffer
-  %sb_buf = buffer.alloca<workgroup> align(16) %sz : buffer
-  %sa = buffer.view %sa_buf[%o0] : buffer -> view<64x72xf16>
-  %sb = buffer.view %sb_buf[%o0] : buffer -> view<64x72xf16>
-
-  // A load: 128 threads = 16 rows x 8 groups of 8 f16 -> 4 passes for 64 rows
-  %la_r0 = index.div %tid, %c8 : index
-  %la_g = index.rem %tid, %c8 : index
-  %la_k = index.mul %la_g, %c8 : index
-
-  %z8_f = vector.splatf 0.0 : vector<8xf32>
-  %z8_h = vector.splatf 0.0 : vector<8xf16>
-  %init = vector.fragment<init> %z8_f shape [%c16, %c16] : vector<8xf32>
-
-  %is_inj = index.cmp eq, %wg_m, %c5 : index
-  scf.if %is_inj {
-    scf.if %do_inj {
-    // ---- Inject WG (4 x 10240 BF16, 4 waves x 16 tokens each!) ----
-    %in_64 = index.cmp ult, %tid, %c64 : index
-    %ij_r = index.div %tid, %c16 : index
-    %ij_g = index.rem %tid, %c16 : index
-    %ij_k = index.mul %ij_g, %c4 : index
-    %w_off = index.mul %wave, %c16 : index
-    %sar = index.add %w_off, %l16 : index
-    // Zero sb[0..15, 0..63] once so rows 4..15 never hold NaN (barrier before wave 0/1 overwrite rows 0..3!)
-    %zr_i = index.div %tid, %c8 : index
-    %zk_i = index.mul %la_g, %c8 : index
-    vector.store %z8_h, %sb[%zr_i, %zk_i] : vector<8xf16>, view<64x72xf16>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-
-    %di = scf.for %b = [%c0 to %c160 step %c1](%ai = %init : vector<8xf32>) -> (vector<8xf32>) {
-      scf.for %p = [%c0 to %c4 step %c1] unroll {
-        %p16 = index.mul %p, %c16 : index
-        %lr = index.add %p16, %la_r0 : index
-        %gt = index.add %tb, %lr : index
-        %in_t = index.cmp ult, %gt, %T : index
-        %xh8 = scf.if %in_t -> (vector<8xf16>) {
-          %gtb = index.assume %gt [lt(%gt, %T)] : index
-          %v8 = vector.load %hnv[%gtb, %b, %la_g, %c0] : view<[%T]x160x8x8xf16> -> vector<8xf16>
-          scf.yield %v8 : vector<8xf16>
-        } else {
-          scf.yield %z8_h : vector<8xf16>
+  %wg_m = index.add %gx, %c0 : index
+  %wg_t = index.add %gy, %c0 : index
+  %tb = index.madd %wg_t, %c4, %wy : index
+  %wb = index.madd %wg_m, %c3, %wx : index
+  %yr0 = index.madd %c0, %c2, %tb : index
+  %ok0 = index.cmp ult, %yr0, %nt : index
+  %safe0 = scf.select %ok0, %yr0, %c0 : index
+  %t0 = index.assume %safe0 [lt(%safe0, %nt)] : index
+  %origin0 = index.madd %t0, %c16, %l16 : index
+  %live_row0 = index.cmp ult, %origin0, %T : index
+  %safe_x0 = scf.select %live_row0, %l16, %c0 : index
+  %xrsub0 = index.div %safe_x0, %tile_row : index
+  %xysub0 = index.rem %safe_x0, %tile_row : index
+  %slice0 = index.madd %t0, %rows_in_16, %xrsub0 : index
+  %xu0 = index.assume %slice0 [lt(%slice0, %tgroups)] : index
+  %rt0 = index.madd %yr0, %c16, %lhalf : index
+  %yr1 = index.madd %c1, %c2, %tb : index
+  %ok1 = index.cmp ult, %yr1, %nt : index
+  %safe1 = scf.select %ok1, %yr1, %c0 : index
+  %t1 = index.assume %safe1 [lt(%safe1, %nt)] : index
+  %origin1 = index.madd %t1, %c16, %l16 : index
+  %live_row1 = index.cmp ult, %origin1, %T : index
+  %safe_x1 = scf.select %live_row1, %l16, %c0 : index
+  %xrsub1 = index.div %safe_x1, %tile_row : index
+  %xysub1 = index.rem %safe_x1, %tile_row : index
+  %slice1 = index.madd %t1, %rows_in_16, %xrsub1 : index
+  %xu1 = index.assume %slice1 [lt(%slice1, %tgroups)] : index
+  %rt1 = index.madd %yr1, %c16, %lhalf : index
+  %xr0 = index.madd %c0, %c1, %wb : index
+  %m0 = index.assume %xr0 [lt(%xr0, %nm)] : index
+  %cm0 = index.madd %m0, %c16, %l16 : index
+  %outm0 = index.assume %cm0 [lt(%cm0, %M)] : index
+  %xr1 = index.madd %c1, %c1, %wb : index
+  %m1 = index.assume %xr1 [lt(%xr1, %nm)] : index
+  %cm1 = index.madd %m1, %c16, %l16 : index
+  %outm1 = index.assume %cm1 [lt(%cm1, %M)] : index
+  %xr2 = index.madd %c2, %c1, %wb : index
+  %m2 = index.assume %xr2 [lt(%xr2, %nm)] : index
+  %cm2 = index.madd %m2, %c16, %l16 : index
+  %outm2 = index.assume %cm2 [lt(%cm2, %M)] : index
+  %active_dn0 = index.cmp ult, %outm2, %m320 : index
+  %readlast = scalar.ori %active_dn0, %do_inj : i1
+  %loaded_m = scf.select %readlast, %m2, %m0 : index
+  %yes = scalar.constant true : i1
+  %active_dn = index.cmp ult, %outm2, %m320 : index
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %r00, %r01, %r02, %r10, %r11, %r12 = scf.for %b = [%c0 to %kb step %c2](%a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>, %a02 = %init : vector<8xf32>, %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>, %a12 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %o00, %o01, %o02, %o10, %o11, %o12 = scf.for %u = [%c0 to %c2 step %c1](%c00 = %a00 : vector<8xf32>, %c01 = %a01 : vector<8xf32>, %c02 = %a02 : vector<8xf32>, %c10 = %a10 : vector<8xf32>, %c11 = %a11 : vector<8xf32>, %c12 = %a12 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %xi = index.add %b, %u : index
+      %ks = index.assume %xi [lt(%xi, %kb)] : index
+      %vA0 = vector.load %xv[%xu0, %ks, %xysub0, %c0] : view<[%tgroups]x[%kb]x8x16xf16> -> vector<16xf16>
+      %fA0 = vector.fragment<lhs> %vA0 shape [%c16, %c16] : vector<16xf16>
+      %vA1 = vector.load %xv[%xu1, %ks, %xysub1, %c0] : view<[%tgroups]x[%kb]x8x16xf16> -> vector<16xf16>
+      %fA1 = vector.fragment<lhs> %vA1 shape [%c16, %c16] : vector<16xf16>
+      %vB0 = vector.load %cv[%m0, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB0 = vector.fragment<rhs> %vB0 shape [%c16, %c16] : vector<16xf16>
+      %vB1 = vector.load %cv[%m1, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB1 = vector.fragment<rhs> %vB1 shape [%c16, %c16] : vector<16xf16>
+      %vB2 = vector.load %cv[%loaded_m, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB2 = vector.fragment<rhs> %vB2 shape [%c16, %c16] : vector<16xf16>
+      %n00 = vector.mma %fA0, %fB0, %c00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n01 = vector.mma %fA0, %fB1, %c01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n02 = vector.mma %fA0, %fB2, %c02 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n10 = vector.mma %fA1, %fB0, %c10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n11 = vector.mma %fA1, %fB1, %c11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n12 = vector.mma %fA1, %fB2, %c12 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.yield %n00, %n01, %n02, %n10, %n11, %n12 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %o00, %o01, %o02, %o10, %o11, %o12 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  scf.for %i = [%c0 to %c8 step %c1] unroll {
+    %ti0 = index.madd %i, %c2, %rt0 : index
+    %valid0 = index.cmp ult, %ti0, %T : index
+    scf.if %valid0 {
+      %tix = index.assume %ti0 [lt(%ti0, %T)] : index
+      %v0 = vector.extract %r00[%i] : vector<8xf32> -> f32
+      scf.if %yes {
+        %xcol = index.assume %outm0 [range(%outm0, 0, 319)] : index
+        %s = scalar.mulf %v0, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      }
+      %v1 = vector.extract %r01[%i] : vector<8xf32> -> f32
+      scf.if %yes {
+        %xcol = index.assume %outm1 [range(%outm1, 0, 319)] : index
+        %s = scalar.mulf %v1, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      }
+      %v2 = vector.extract %r02[%i] : vector<8xf32> -> f32
+      scf.if %active_dn {
+        %xcol = index.assume %outm2 [range(%outm2, 0, 319)] : index
+        %s = scalar.mulf %v2, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      } else {
+        %ii = index.sub %outm2, %m320 : index
+        %live = index.cmp ult, %ii, %c4 : index
+        %store_inj = scalar.andi %live, %do_inj : i1
+        scf.if %store_inj {
+          %dim = index.assume %ii [range(%ii, 0, 3)] : index
+          view.store %v2, %iv[%tix, %dim] : f32, view<[%T]x4xf32>
         }
-        vector.store %xh8, %sa[%lr, %la_k] : vector<8xf16>, view<64x72xf16>
       }
-      scf.if %in_64 {
-        %ij_rb = index.assume %ij_r [range(%ij_r, 0, 3)] : index
-        %wb4 = vector.load %iwv[%ij_rb, %b, %ij_g, %c0] : view<4x160x16x4xbf16> -> vector<4xbf16>
-        %wf4 = vector.extf %wb4 : vector<4xbf16> to vector<4xf32>
-        %wh4 = vector.fptrunc %wf4 : vector<4xf32> to vector<4xf16>
-        vector.store %wh4, %sb[%ij_rb, %ij_k] : vector<4xf16>, view<64x72xf16>
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %ri = scf.for %ks = [%c0 to %c64 step %c16](%ti = %ai : vector<8xf32>) -> (vector<8xf32>) unroll {
-        %fa_v = vector.load %sa[%sar, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fb_v = vector.load %sb[%l16, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fa = vector.fragment<lhs> %fa_v shape [%c16, %c16] : vector<16xf16>
-        %fb = vector.fragment<rhs> %fb_v shape [%c16, %c16] : vector<16xf16>
-        %ni = vector.mma %fa, %fb, %ti : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        scf.yield %ni : vector<8xf32>
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %ri : vector<8xf32>
     }
-    %is_ij_col = index.cmp ult, %l16, %c4 : index
-    scf.if %is_ij_col {
-      %l4 = index.assume %l16 [range(%l16, 0, 3)] : index
-      %tr_b = index.add %tb, %w_off : index
-      scf.for %i = [%c0 to %c8 step %c1] unroll {
-        %i2 = index.mul %i, %c2 : index
-        %rloc = index.add %i2, %lhalf : index
-        %gt = index.add %tr_b, %rloc : index
-        %in_t = index.cmp ult, %gt, %T : index
-        scf.if %in_t {
-          %gtb = index.assume %gt [lt(%gt, %T)] : index
-          %vi = vector.extract %di[%i] : vector<8xf32> -> f32
-          view.store %vi, %iov[%gtb, %l4] : f32, view<[%T]x4xf32>
+    %ti1 = index.madd %i, %c2, %rt1 : index
+    %valid1 = index.cmp ult, %ti1, %T : index
+    scf.if %valid1 {
+      %tix = index.assume %ti1 [lt(%ti1, %T)] : index
+      %v0 = vector.extract %r10[%i] : vector<8xf32> -> f32
+      scf.if %yes {
+        %xcol = index.assume %outm0 [range(%outm0, 0, 319)] : index
+        %s = scalar.mulf %v0, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      }
+      %v1 = vector.extract %r11[%i] : vector<8xf32> -> f32
+      scf.if %yes {
+        %xcol = index.assume %outm1 [range(%outm1, 0, 319)] : index
+        %s = scalar.mulf %v1, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      }
+      %v2 = vector.extract %r12[%i] : vector<8xf32> -> f32
+      scf.if %active_dn {
+        %xcol = index.assume %outm2 [range(%outm2, 0, 319)] : index
+        %s = scalar.mulf %v2, %q : f32
+        %gate = scalar.logisticf<afn> %s : f32
+        %y = scalar.mulf %s, %gate : f32
+        view.store %y, %ov[%tix, %xcol] : f32, view<[%T]x320xf32>
+      } else {
+        %ii = index.sub %outm2, %m320 : index
+        %live = index.cmp ult, %ii, %c4 : index
+        %store_inj = scalar.andi %live, %do_inj : i1
+        scf.if %store_inj {
+          %dim = index.assume %ii [range(%ii, 0, 3)] : index
+          view.store %v2, %iv[%tix, %dim] : f32, view<[%T]x4xf32>
         }
-      }
-    }
-    }
-  } else {
-    // ---- Down WG (64 rows x 64 tokens, 2x2 wave grid, 4 accs/wave, 2 barriers/K64!) ----
-    %wgm5 = index.assume %wg_m [range(%wg_m, 0, 4)] : index
-    %mb = index.mul %wgm5, %c64 : index
-    %wy = index.div %wave, %c2 : index
-    %wx = index.rem %wave, %c2 : index
-    %wr0 = index.mul %wy, %c32 : index
-    %wc0 = index.mul %wx, %c32 : index
-    %sar0 = index.add %wr0, %l16 : index
-    %sar1 = index.add %sar0, %c16 : index
-    %sbr0 = index.add %wc0, %l16 : index
-    %sbr1 = index.add %sbr0, %c16 : index
-
-    %lb_r0 = index.div %tid, %c4 : index
-    %lb_g = index.rem %tid, %c4 : index
-    %lb_k0 = index.mul %lb_g, %c16 : index
-    %lb_k8 = index.add %lb_k0, %c8 : index
-
-    %c00, %c01, %c10, %c11 = scf.for %b = [%c0 to %c160 step %c1](
-        %a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>,
-        %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>
-    ) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-      scf.for %p = [%c0 to %c4 step %c1] unroll {
-        %p16 = index.mul %p, %c16 : index
-        %lr = index.add %p16, %la_r0 : index
-        %gt = index.add %tb, %lr : index
-        %in_t = index.cmp ult, %gt, %T : index
-        %xh8 = scf.if %in_t -> (vector<8xf16>) {
-          %gtb = index.assume %gt [lt(%gt, %T)] : index
-          %v8 = vector.load %hnv[%gtb, %b, %la_g, %c0] : view<[%T]x160x8x8xf16> -> vector<8xf16>
-          scf.yield %v8 : vector<8xf16>
-        } else {
-          scf.yield %z8_h : vector<8xf16>
-        }
-        vector.store %xh8, %sa[%lr, %la_k] : vector<8xf16>, view<64x72xf16>
-      }
-      scf.for %p = [%c0 to %c2 step %c1] unroll {
-        %p32 = index.mul %p, %c32 : index
-        %lr = index.add %p32, %lb_r0 : index
-        %gm = index.add %mb, %lr : index
-        %sh = view.load %sv[%gm, %b] : view<320x160xf16> -> f16
-        %c16_v = vector.load %cv[%gm, %b, %lb_g, %c0] : view<320x160x4x16xi8> -> vector<16xi8>
-        %lo8 = vector.slice %c16_v[0] : vector<16xi8> -> vector<8xi8>
-        %hi8 = vector.slice %c16_v[8] : vector<16xi8> -> vector<8xi8>
-        %wh0 = func.call @agnes_e4m3_unpack8_f16(%lo8, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
-        %wh1 = func.call @agnes_e4m3_unpack8_f16(%hi8, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
-        vector.store %wh0, %sb[%lr, %lb_k0] : vector<8xf16>, view<64x72xf16>
-        vector.store %wh1, %sb[%lr, %lb_k8] : vector<8xf16>, view<64x72xf16>
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %r00, %r01, %r10, %r11 = scf.for %ks = [%c0 to %c64 step %c16](
-          %t00 = %a00 : vector<8xf32>, %t01 = %a01 : vector<8xf32>,
-          %t10 = %a10 : vector<8xf32>, %t11 = %a11 : vector<8xf32>
-      ) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-        %fa0_v = vector.load %sa[%sar0, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fa1_v = vector.load %sa[%sar1, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fb0_v = vector.load %sb[%sbr0, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fb1_v = vector.load %sb[%sbr1, %ks] : view<64x72xf16> -> vector<16xf16>
-        %fa0 = vector.fragment<lhs> %fa0_v shape [%c16, %c16] : vector<16xf16>
-        %fa1 = vector.fragment<lhs> %fa1_v shape [%c16, %c16] : vector<16xf16>
-        %fb0 = vector.fragment<rhs> %fb0_v shape [%c16, %c16] : vector<16xf16>
-        %fb1 = vector.fragment<rhs> %fb1_v shape [%c16, %c16] : vector<16xf16>
-        %n00 = vector.mma %fa0, %fb0, %t00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %n01 = vector.mma %fa0, %fb1, %t01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %n10 = vector.mma %fa1, %fb0, %t10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %n11 = vector.mma %fa1, %fb1, %t11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        scf.yield %n00, %n01, %n10, %n11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %r00, %r01, %r10, %r11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    }
-
-    // Apply fused SiLU(x / 4) and write dov[T, 320]
-    %qtr = scalar.constant 0.25 : f32
-    %gm0 = index.add %mb, %sbr0 : index
-    %gm1 = index.add %mb, %sbr1 : index
-    %tr_b0 = index.add %tb, %wr0 : index
-    %tr_b1 = index.add %tr_b0, %c16 : index
-    scf.for %i = [%c0 to %c8 step %c1] unroll {
-      %i2 = index.mul %i, %c2 : index
-      %rloc = index.add %i2, %lhalf : index
-      %gt0 = index.add %tr_b0, %rloc : index
-      %in0 = index.cmp ult, %gt0, %T : index
-      scf.if %in0 {
-        %gt0b = index.assume %gt0 [lt(%gt0, %T)] : index
-        %v00 = vector.extract %c00[%i] : vector<8xf32> -> f32
-        %v01 = vector.extract %c01[%i] : vector<8xf32> -> f32
-        %s00 = scalar.mulf %v00, %qtr : f32
-        %s01 = scalar.mulf %v01, %qtr : f32
-        %g00 = scalar.logisticf<afn> %s00 : f32
-        %g01 = scalar.logisticf<afn> %s01 : f32
-        %y00 = scalar.mulf %s00, %g00 : f32
-        %y01 = scalar.mulf %s01, %g01 : f32
-        view.store %y00, %dov[%gt0b, %gm0] : f32, view<[%T]x320xf32>
-        view.store %y01, %dov[%gt0b, %gm1] : f32, view<[%T]x320xf32>
-      }
-      %gt1 = index.add %tr_b1, %rloc : index
-      %in1 = index.cmp ult, %gt1, %T : index
-      scf.if %in1 {
-        %gt1b = index.assume %gt1 [lt(%gt1, %T)] : index
-        %v10 = vector.extract %c10[%i] : vector<8xf32> -> f32
-        %v11 = vector.extract %c11[%i] : vector<8xf32> -> f32
-        %s10 = scalar.mulf %v10, %qtr : f32
-        %s11 = scalar.mulf %v11, %qtr : f32
-        %g10 = scalar.logisticf<afn> %s10 : f32
-        %g11 = scalar.logisticf<afn> %s11 : f32
-        %y10 = scalar.mulf %s10, %g10 : f32
-        %y11 = scalar.mulf %s11, %g11 : f32
-        view.store %y10, %dov[%gt1b, %gm0] : f32, view<[%T]x320xf32>
-        view.store %y11, %dov[%gt1b, %gm1] : f32, view<[%T]x320xf32>
       }
     }
   }
@@ -559,7 +556,7 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_combine_wmma") @agnes_h
   kernel.launch.config workgroups(%c80, %T_t64, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%T_a: index, %dn_b: buffer, %up_c_b: buffer, %up_s_b: buffer, %hn_f16_b: buffer, %out_b: buffer) {
   %dn, %up_c, %up_s, %hn, %out = buffer.assume.noalias %dn_b, %up_c_b, %up_s_b, %hn_f16_b, %out_b : buffer, buffer, buffer, buffer, buffer
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %o0 = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -590,7 +587,11 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_combine_wmma") @agnes_h
   %dnv = buffer.view %dn[%o0] : buffer -> view<[%T]x5x8x2x4xf32>
   %cv = buffer.view %up_c[%o0] : buffer -> view<4x2560x5x4x16xi8>
   %sv = buffer.view %up_s[%o0] : buffer -> view<4x2560x5xf16>
-  %hnv = buffer.view %hn[%o0] : buffer -> view<[%T]x4x2560xf16>
+  %lrstep = index.constant 8 : index
+  %lrpad = index.constant 7 : index
+  %lt = index.add %T, %lrpad : index
+  %ltc = index.div %lt, %lrstep : index
+  %hnv = buffer.view %hn[%o0] : buffer -> view<[%ltc]x4x160x8x16xf16>
   %ov = buffer.view %out[%o0] : buffer -> view<[%T]x2560xf32>
 
   // LDS: sa[64, 72] f16 (9,216 B) + sb[128, 72] f16 (18,432 B) = 27,648 B (2 WGs/CU = 16 waves/CU!)
@@ -715,8 +716,18 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_combine_wmma") @agnes_h
       %e01 = vector.extract %u01[%i] : vector<8xf32> -> f32
       %g00 = scalar.logisticf<afn> %e00 : f32
       %g01 = scalar.logisticf<afn> %e01 : f32
-      %h00_h = view.load %hnv[%gt0b, %ws, %gd0] : view<[%T]x4x2560xf16> -> f16
-      %h01_h = view.load %hnv[%gt0b, %ws, %gd1] : view<[%T]x4x2560xf16> -> f16
+      %rr00 = index.div %gt0b, %lrstep : index
+      %rg00 = index.assume %rr00 [lt(%rr00, %ltc)] : index
+      %rc00 = index.rem %gt0b, %lrstep : index
+      %cb00 = index.div %gd0, %c16 : index
+      %cs00 = index.rem %gd0, %c16 : index
+      %h00_h = view.load %hnv[%rg00, %ws, %cb00, %rc00, %cs00] : view<[%ltc]x4x160x8x16xf16> -> f16
+      %rr01 = index.div %gt0b, %lrstep : index
+      %rg01 = index.assume %rr01 [lt(%rr01, %ltc)] : index
+      %rc01 = index.rem %gt0b, %lrstep : index
+      %cb01 = index.div %gd1, %c16 : index
+      %cs01 = index.rem %gd1, %c16 : index
+      %h01_h = view.load %hnv[%rg01, %ws, %cb01, %rc01, %cs01] : view<[%ltc]x4x160x8x16xf16> -> f16
       %h00 = scalar.extf %h00_h : f16 to f32
       %h01 = scalar.extf %h01_h : f16 to f32
       %m00 = scalar.mulf %g00, %h00 : f32
@@ -766,8 +777,18 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_combine_wmma") @agnes_h
       %e11 = vector.extract %u11[%i] : vector<8xf32> -> f32
       %g10 = scalar.logisticf<afn> %e10 : f32
       %g11 = scalar.logisticf<afn> %e11 : f32
-      %h10_h = view.load %hnv[%gt1b, %ws, %gd0] : view<[%T]x4x2560xf16> -> f16
-      %h11_h = view.load %hnv[%gt1b, %ws, %gd1] : view<[%T]x4x2560xf16> -> f16
+      %rr10 = index.div %gt1b, %lrstep : index
+      %rg10 = index.assume %rr10 [lt(%rr10, %ltc)] : index
+      %rc10 = index.rem %gt1b, %lrstep : index
+      %cb10 = index.div %gd0, %c16 : index
+      %cs10 = index.rem %gd0, %c16 : index
+      %h10_h = view.load %hnv[%rg10, %ws, %cb10, %rc10, %cs10] : view<[%ltc]x4x160x8x16xf16> -> f16
+      %rr11 = index.div %gt1b, %lrstep : index
+      %rg11 = index.assume %rr11 [lt(%rr11, %ltc)] : index
+      %rc11 = index.rem %gt1b, %lrstep : index
+      %cb11 = index.div %gd1, %c16 : index
+      %cs11 = index.rem %gd1, %c16 : index
+      %h11_h = view.load %hnv[%rg11, %ws, %cb11, %rc11, %cs11] : view<[%ltc]x4x160x8x16xf16> -> f16
       %h10 = scalar.extf %h10_h : f16 to f32
       %h11 = scalar.extf %h11_h : f16 to f32
       %m10 = scalar.mulf %g10, %h10 : f32
@@ -801,6 +822,541 @@ kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_combine_wmma") @agnes_h
       %sum = scalar.addf %s01, %s23 : f32
       %out_v = scalar.mulf %sum, %qtr : f32
       view.store %out_v, %ov[%gtb, %st_gd] : f32, view<[%T]x2560xf32>
+    }
+  }
+  kernel.return
+}
+
+// Large 6144 -> 2560 prefill projections. Repack A and B to contiguous
+// 16x16 tiles before a 64x64 per-wave contraction in the same K order.
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_tile_w") @agnes_tile_w(%kb: index, %nb: index) {
+  %one = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%kb, %nb, %one) workgroup_size(%th, %one, %one) : index
+} launch(%n_a: index, %k_a: index, %x_b: buffer, %scales_b: buffer, %out_b: buffer) {
+  %x, %scales, %out = buffer.assume.noalias %x_b, %scales_b, %out_b : buffer, buffer, buffer
+  %n = index.assume %n_a [range(%n_a, 1, 10240)] : index
+  %k = index.assume %k_a [range(%k_a, 64, 10240), multiple_of(%k_a, 64)] : index
+  %off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %step = index.constant 16 : index
+  %src_k = index.div %k, %c64 : index
+  %dst_k = index.div %k, %c16 : index
+  %n15 = index.add %n, %c15 : index
+  %nt = index.div %n15, %c16 : index
+  %vx = buffer.view %x[%off] : buffer -> view<[%n]x[%src_k]x4x16xi8>
+  %vs = buffer.view %scales[%off] : buffer -> view<[%n]x[%src_k]xf16>
+  %vo = buffer.view %out[%off] : buffer -> view<[%nt]x[%dst_k]x16x16xf16>
+  %g = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %ty = index.assume %y [lt(%y, %nt)] : index
+  %id = kernel.workitem.id<x> : index
+  %r = index.div %id, %step : index
+  %c = index.rem %id, %step : index
+  %cg = index.madd %g, %step, %c : index
+  %ci = index.assume %cg [lt(%cg, %dst_k)] : index
+  %gb = index.div %ci, %c4 : index
+  %b = index.assume %gb [lt(%gb, %src_k)] : index
+  %p = index.rem %ci, %c4 : index
+  %ry = index.madd %ty, %c16, %r : index
+  %ok = index.cmp ult, %ry, %n : index
+  %cl = scf.select %ok, %ry, %c0 : index
+  %row = index.assume %cl [lt(%cl, %n)] : index
+  %sh = view.load %vs[%row, %b] : view<[%n]x[%src_k]xf16> -> f16
+  %cc = vector.load %vx[%row, %b, %p, %c0] : view<[%n]x[%src_k]x4x16xi8> -> vector<16xi8>
+  %lo = vector.slice %cc[0] : vector<16xi8> -> vector<8xi8>
+  %hi = vector.slice %cc[8] : vector<16xi8> -> vector<8xi8>
+  %v0 = func.call @agnes_e4m3_unpack8_f16(%lo, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
+  %v1 = func.call @agnes_e4m3_unpack8_f16(%hi, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
+  vector.store %v0, %vo[%ty, %ci, %r, %c0] : vector<8xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  vector.store %v1, %vo[%ty, %ci, %r, %c8] : vector<8xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  kernel.return
+}
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_tile_x") @agnes_tile_x(%kb: index, %nb: index) {
+  %one = index.constant 1 : index
+  %th = index.constant 256 : index
+  kernel.launch.config workgroups(%kb, %nb, %one) workgroup_size(%th, %one, %one) : index
+} launch(%n_a: index, %k_a: index, %x_b: buffer, %scales_b: buffer, %out_b: buffer) {
+  %x, %scales, %out = buffer.assume.noalias %x_b, %scales_b, %out_b : buffer, buffer, buffer
+  %n = index.assume %n_a [range(%n_a, 1, 32768)] : index
+  %k = index.assume %k_a [range(%k_a, 64, 10240), multiple_of(%k_a, 64)] : index
+  %off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %step = index.constant 16 : index
+  %src_k = index.div %k, %c64 : index
+  %dst_k = index.div %k, %c16 : index
+  %n15 = index.add %n, %c15 : index
+  %nt = index.div %n15, %c16 : index
+  %vx = buffer.view %x[%off] : buffer -> view<[%n]x[%src_k]x4x16xf32>
+  %vs = buffer.view %scales[%off] : buffer -> view<[%n]x[%src_k]xf16>
+  %vo = buffer.view %out[%off] : buffer -> view<[%nt]x[%dst_k]x16x16xf16>
+  %g = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %ty = index.assume %y [lt(%y, %nt)] : index
+  %id = kernel.workitem.id<x> : index
+  %r = index.div %id, %step : index
+  %c = index.rem %id, %step : index
+  %cg = index.madd %g, %step, %c : index
+  %ci = index.assume %cg [lt(%cg, %dst_k)] : index
+  %gb = index.div %ci, %c4 : index
+  %b = index.assume %gb [lt(%gb, %src_k)] : index
+  %p = index.rem %ci, %c4 : index
+  %ry = index.madd %ty, %c16, %r : index
+  %ok = index.cmp ult, %ry, %n : index
+  %cl = scf.select %ok, %ry, %c0 : index
+  %row = index.assume %cl [lt(%cl, %n)] : index
+  %xf = vector.load %vx[%row, %b, %p, %c0] : view<[%n]x[%src_k]x4x16xf32> -> vector<16xf32>
+  %xh = vector.fptrunc %xf : vector<16xf32> to vector<16xf16>
+  vector.store %xh, %vo[%ty, %ci, %r, %c0] : vector<16xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  kernel.return
+}
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_block_gemm") @agnes_block_gemm(%M_t128: index, %T_t64: index) {
+  %c1 = index.constant 1 : index
+  %th = index.constant 32 : index
+  kernel.launch.config workgroups(%M_t128, %T_t64, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%M_a: index, %K_a: index, %T_a: index, %x_b: buffer, %codes_b: buffer, %scales_b: buffer, %out_b: buffer) {
+  %x, %codes, %scales, %out = buffer.assume.noalias %x_b, %codes_b, %scales_b, %out_b : buffer, buffer, buffer, buffer
+  %M = index.assume %M_a [range(%M_a, 128, 262144), multiple_of(%M_a, 128)] : index
+  %K = index.assume %K_a [range(%K_a, 64, 32768), multiple_of(%K_a, 64)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %o0 = index.constant 0 : offset
+  %tid_r = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_r [range(%tid_r, 0, 31)] : index
+  %wave = index.div %tid, %c32 : index
+  %lane = index.rem %tid, %c32 : index
+  %l16 = index.rem %lane, %c16 : index
+  %lhalf = index.div %lane, %c16 : index
+  %wy = index.div %wave, %c1 : index
+  %wx = index.rem %wave, %c1 : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %kb = index.div %K, %c16 : index
+  %ax = index.add %T, %c15 : index
+  %nt = index.div %ax, %c16 : index
+  %nm = index.div %M, %c16 : index
+  %xv = buffer.view %x[%o0] : buffer -> view<[%nt]x[%kb]x16x16xf16>
+  %cv = buffer.view %codes[%o0] : buffer -> view<[%nm]x[%kb]x16x16xf16>
+  %ov = buffer.view %out[%o0] : buffer -> view<[%T]x[%M]xf32>
+  %wg_m = index.add %gx, %c0 : index
+  %wg_t = index.add %gy, %c0 : index
+  %tb = index.madd %wg_t, %c4, %wy : index
+  %wb = index.madd %wg_m, %c4, %wx : index
+  %yr0 = index.madd %c0, %c1, %tb : index
+  %ok0 = index.cmp ult, %yr0, %nt : index
+  %safe0 = scf.select %ok0, %yr0, %c0 : index
+  %t0 = index.assume %safe0 [lt(%safe0, %nt)] : index
+  %rt0 = index.madd %yr0, %c16, %lhalf : index
+  %yr1 = index.madd %c1, %c1, %tb : index
+  %ok1 = index.cmp ult, %yr1, %nt : index
+  %safe1 = scf.select %ok1, %yr1, %c0 : index
+  %t1 = index.assume %safe1 [lt(%safe1, %nt)] : index
+  %rt1 = index.madd %yr1, %c16, %lhalf : index
+  %yr2 = index.madd %c2, %c1, %tb : index
+  %ok2 = index.cmp ult, %yr2, %nt : index
+  %safe2 = scf.select %ok2, %yr2, %c0 : index
+  %t2 = index.assume %safe2 [lt(%safe2, %nt)] : index
+  %rt2 = index.madd %yr2, %c16, %lhalf : index
+  %yr3 = index.madd %c3, %c1, %tb : index
+  %ok3 = index.cmp ult, %yr3, %nt : index
+  %safe3 = scf.select %ok3, %yr3, %c0 : index
+  %t3 = index.assume %safe3 [lt(%safe3, %nt)] : index
+  %rt3 = index.madd %yr3, %c16, %lhalf : index
+  %xr0 = index.madd %c0, %c1, %wb : index
+  %m0 = index.assume %xr0 [lt(%xr0, %nm)] : index
+  %cm0 = index.madd %m0, %c16, %l16 : index
+  %outm0 = index.assume %cm0 [lt(%cm0, %M)] : index
+  %xr1 = index.madd %c1, %c1, %wb : index
+  %m1 = index.assume %xr1 [lt(%xr1, %nm)] : index
+  %cm1 = index.madd %m1, %c16, %l16 : index
+  %outm1 = index.assume %cm1 [lt(%cm1, %M)] : index
+  %xr2 = index.madd %c2, %c1, %wb : index
+  %m2 = index.assume %xr2 [lt(%xr2, %nm)] : index
+  %cm2 = index.madd %m2, %c16, %l16 : index
+  %outm2 = index.assume %cm2 [lt(%cm2, %M)] : index
+  %xr3 = index.madd %c3, %c1, %wb : index
+  %m3 = index.assume %xr3 [lt(%xr3, %nm)] : index
+  %cm3 = index.madd %m3, %c16, %l16 : index
+  %outm3 = index.assume %cm3 [lt(%cm3, %M)] : index
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+  %r00, %r01, %r02, %r03, %r10, %r11, %r12, %r13, %r20, %r21, %r22, %r23, %r30, %r31, %r32, %r33 = scf.for %b = [%c0 to %kb step %c4](%a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>, %a02 = %init : vector<8xf32>, %a03 = %init : vector<8xf32>, %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>, %a12 = %init : vector<8xf32>, %a13 = %init : vector<8xf32>, %a20 = %init : vector<8xf32>, %a21 = %init : vector<8xf32>, %a22 = %init : vector<8xf32>, %a23 = %init : vector<8xf32>, %a30 = %init : vector<8xf32>, %a31 = %init : vector<8xf32>, %a32 = %init : vector<8xf32>, %a33 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %o00, %o01, %o02, %o03, %o10, %o11, %o12, %o13, %o20, %o21, %o22, %o23, %o30, %o31, %o32, %o33 = scf.for %u = [%c0 to %c4 step %c1](%c00 = %a00 : vector<8xf32>, %c01 = %a01 : vector<8xf32>, %c02 = %a02 : vector<8xf32>, %c03 = %a03 : vector<8xf32>, %c10 = %a10 : vector<8xf32>, %c11 = %a11 : vector<8xf32>, %c12 = %a12 : vector<8xf32>, %c13 = %a13 : vector<8xf32>, %c20 = %a20 : vector<8xf32>, %c21 = %a21 : vector<8xf32>, %c22 = %a22 : vector<8xf32>, %c23 = %a23 : vector<8xf32>, %c30 = %a30 : vector<8xf32>, %c31 = %a31 : vector<8xf32>, %c32 = %a32 : vector<8xf32>, %c33 = %a33 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %xi = index.add %b, %u : index
+      %ks = index.assume %xi [lt(%xi, %kb)] : index
+      %vA0 = vector.load %xv[%t0, %ks, %l16, %c0] : view<[%nt]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fA0 = vector.fragment<lhs> %vA0 shape [%c16, %c16] : vector<16xf16>
+      %vA1 = vector.load %xv[%t1, %ks, %l16, %c0] : view<[%nt]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fA1 = vector.fragment<lhs> %vA1 shape [%c16, %c16] : vector<16xf16>
+      %vA2 = vector.load %xv[%t2, %ks, %l16, %c0] : view<[%nt]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fA2 = vector.fragment<lhs> %vA2 shape [%c16, %c16] : vector<16xf16>
+      %vA3 = vector.load %xv[%t3, %ks, %l16, %c0] : view<[%nt]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fA3 = vector.fragment<lhs> %vA3 shape [%c16, %c16] : vector<16xf16>
+      %vB0 = vector.load %cv[%m0, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB0 = vector.fragment<rhs> %vB0 shape [%c16, %c16] : vector<16xf16>
+      %vB1 = vector.load %cv[%m1, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB1 = vector.fragment<rhs> %vB1 shape [%c16, %c16] : vector<16xf16>
+      %vB2 = vector.load %cv[%m2, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB2 = vector.fragment<rhs> %vB2 shape [%c16, %c16] : vector<16xf16>
+      %vB3 = vector.load %cv[%m3, %ks, %l16, %c0] : view<[%nm]x[%kb]x16x16xf16> -> vector<16xf16>
+      %fB3 = vector.fragment<rhs> %vB3 shape [%c16, %c16] : vector<16xf16>
+      %n00 = vector.mma %fA0, %fB0, %c00 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n01 = vector.mma %fA0, %fB1, %c01 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n02 = vector.mma %fA0, %fB2, %c02 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n03 = vector.mma %fA0, %fB3, %c03 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n10 = vector.mma %fA1, %fB0, %c10 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n11 = vector.mma %fA1, %fB1, %c11 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n12 = vector.mma %fA1, %fB2, %c12 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n13 = vector.mma %fA1, %fB3, %c13 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n20 = vector.mma %fA2, %fB0, %c20 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n21 = vector.mma %fA2, %fB1, %c21 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n22 = vector.mma %fA2, %fB2, %c22 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n23 = vector.mma %fA2, %fB3, %c23 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n30 = vector.mma %fA3, %fB0, %c30 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n31 = vector.mma %fA3, %fB1, %c31 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n32 = vector.mma %fA3, %fB2, %c32 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n33 = vector.mma %fA3, %fB3, %c33 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.yield %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13, %n20, %n21, %n22, %n23, %n30, %n31, %n32, %n33 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %o00, %o01, %o02, %o03, %o10, %o11, %o12, %o13, %o20, %o21, %o22, %o23, %o30, %o31, %o32, %o33 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  scf.for %i = [%c0 to %c8 step %c1] unroll {
+    %ti0 = index.madd %i, %c2, %rt0 : index
+    %valid0 = index.cmp ult, %ti0, %T : index
+    scf.if %valid0 {
+      %tix = index.assume %ti0 [lt(%ti0, %T)] : index
+      %v0 = vector.extract %r00[%i] : vector<8xf32> -> f32
+      view.store %v0, %ov[%tix, %outm0] : f32, view<[%T]x[%M]xf32>
+      %v1 = vector.extract %r01[%i] : vector<8xf32> -> f32
+      view.store %v1, %ov[%tix, %outm1] : f32, view<[%T]x[%M]xf32>
+      %v2 = vector.extract %r02[%i] : vector<8xf32> -> f32
+      view.store %v2, %ov[%tix, %outm2] : f32, view<[%T]x[%M]xf32>
+      %v3 = vector.extract %r03[%i] : vector<8xf32> -> f32
+      view.store %v3, %ov[%tix, %outm3] : f32, view<[%T]x[%M]xf32>
+    }
+    %ti1 = index.madd %i, %c2, %rt1 : index
+    %valid1 = index.cmp ult, %ti1, %T : index
+    scf.if %valid1 {
+      %tix = index.assume %ti1 [lt(%ti1, %T)] : index
+      %v0 = vector.extract %r10[%i] : vector<8xf32> -> f32
+      view.store %v0, %ov[%tix, %outm0] : f32, view<[%T]x[%M]xf32>
+      %v1 = vector.extract %r11[%i] : vector<8xf32> -> f32
+      view.store %v1, %ov[%tix, %outm1] : f32, view<[%T]x[%M]xf32>
+      %v2 = vector.extract %r12[%i] : vector<8xf32> -> f32
+      view.store %v2, %ov[%tix, %outm2] : f32, view<[%T]x[%M]xf32>
+      %v3 = vector.extract %r13[%i] : vector<8xf32> -> f32
+      view.store %v3, %ov[%tix, %outm3] : f32, view<[%T]x[%M]xf32>
+    }
+    %ti2 = index.madd %i, %c2, %rt2 : index
+    %valid2 = index.cmp ult, %ti2, %T : index
+    scf.if %valid2 {
+      %tix = index.assume %ti2 [lt(%ti2, %T)] : index
+      %v0 = vector.extract %r20[%i] : vector<8xf32> -> f32
+      view.store %v0, %ov[%tix, %outm0] : f32, view<[%T]x[%M]xf32>
+      %v1 = vector.extract %r21[%i] : vector<8xf32> -> f32
+      view.store %v1, %ov[%tix, %outm1] : f32, view<[%T]x[%M]xf32>
+      %v2 = vector.extract %r22[%i] : vector<8xf32> -> f32
+      view.store %v2, %ov[%tix, %outm2] : f32, view<[%T]x[%M]xf32>
+      %v3 = vector.extract %r23[%i] : vector<8xf32> -> f32
+      view.store %v3, %ov[%tix, %outm3] : f32, view<[%T]x[%M]xf32>
+    }
+    %ti3 = index.madd %i, %c2, %rt3 : index
+    %valid3 = index.cmp ult, %ti3, %T : index
+    scf.if %valid3 {
+      %tix = index.assume %ti3 [lt(%ti3, %T)] : index
+      %v0 = vector.extract %r30[%i] : vector<8xf32> -> f32
+      view.store %v0, %ov[%tix, %outm0] : f32, view<[%T]x[%M]xf32>
+      %v1 = vector.extract %r31[%i] : vector<8xf32> -> f32
+      view.store %v1, %ov[%tix, %outm1] : f32, view<[%T]x[%M]xf32>
+      %v2 = vector.extract %r32[%i] : vector<8xf32> -> f32
+      view.store %v2, %ov[%tix, %outm2] : f32, view<[%T]x[%M]xf32>
+      %v3 = vector.extract %r33[%i] : vector<8xf32> -> f32
+      view.store %v3, %ov[%tix, %outm3] : f32, view<[%T]x[%M]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Pack K=320 in strips of four 16-wide fragments.
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_up_w") @agnes_up_w(%kb: index, %nb: index) {
+  %one = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%kb, %nb, %one) workgroup_size(%th, %one, %one) : index
+} launch(%n_a: index, %k_a: index, %x_b: buffer, %scales_b: buffer, %out_b: buffer) {
+  %x, %scales, %out = buffer.assume.noalias %x_b, %scales_b, %out_b : buffer, buffer, buffer
+  %n = index.assume %n_a [range(%n_a, 1, 10240)] : index
+  %k = index.assume %k_a [range(%k_a, 64, 10240), multiple_of(%k_a, 64)] : index
+  %off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %step = index.constant 4 : index
+  %src_k = index.div %k, %c64 : index
+  %dst_k = index.div %k, %c16 : index
+  %n15 = index.add %n, %c15 : index
+  %nt = index.div %n15, %c16 : index
+  %vx = buffer.view %x[%off] : buffer -> view<[%n]x[%src_k]x4x16xi8>
+  %vs = buffer.view %scales[%off] : buffer -> view<[%n]x[%src_k]xf16>
+  %vo = buffer.view %out[%off] : buffer -> view<[%nt]x[%dst_k]x16x16xf16>
+  %g = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %ty = index.assume %y [lt(%y, %nt)] : index
+  %id = kernel.workitem.id<x> : index
+  %r = index.div %id, %step : index
+  %c = index.rem %id, %step : index
+  %cg = index.madd %g, %step, %c : index
+  %ci = index.assume %cg [lt(%cg, %dst_k)] : index
+  %gb = index.div %ci, %c4 : index
+  %b = index.assume %gb [lt(%gb, %src_k)] : index
+  %p = index.rem %ci, %c4 : index
+  %ry = index.madd %ty, %c16, %r : index
+  %ok = index.cmp ult, %ry, %n : index
+  %cl = scf.select %ok, %ry, %c0 : index
+  %row = index.assume %cl [lt(%cl, %n)] : index
+  %sh = view.load %vs[%row, %b] : view<[%n]x[%src_k]xf16> -> f16
+  %cc = vector.load %vx[%row, %b, %p, %c0] : view<[%n]x[%src_k]x4x16xi8> -> vector<16xi8>
+  %lo = vector.slice %cc[0] : vector<16xi8> -> vector<8xi8>
+  %hi = vector.slice %cc[8] : vector<16xi8> -> vector<8xi8>
+  %v0 = func.call @agnes_e4m3_unpack8_f16(%lo, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
+  %v1 = func.call @agnes_e4m3_unpack8_f16(%hi, %sh) : (vector<8xi8>, f16) -> (vector<8xf16>)
+  vector.store %v0, %vo[%ty, %ci, %r, %c0] : vector<8xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  vector.store %v1, %vo[%ty, %ci, %r, %c8] : vector<8xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  kernel.return
+}
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_up_x") @agnes_up_x(%kb: index, %nb: index) {
+  %one = index.constant 1 : index
+  %th = index.constant 64 : index
+  kernel.launch.config workgroups(%kb, %nb, %one) workgroup_size(%th, %one, %one) : index
+} launch(%n_a: index, %k_a: index, %x_b: buffer, %scales_b: buffer, %out_b: buffer) {
+  %x, %scales, %out = buffer.assume.noalias %x_b, %scales_b, %out_b : buffer, buffer, buffer
+  %n = index.assume %n_a [range(%n_a, 1, 32768)] : index
+  %k = index.assume %k_a [range(%k_a, 64, 10240), multiple_of(%k_a, 64)] : index
+  %off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %step = index.constant 4 : index
+  %src_k = index.div %k, %c64 : index
+  %dst_k = index.div %k, %c16 : index
+  %n15 = index.add %n, %c15 : index
+  %nt = index.div %n15, %c16 : index
+  %vx = buffer.view %x[%off] : buffer -> view<[%n]x[%src_k]x4x16xf32>
+  %vs = buffer.view %scales[%off] : buffer -> view<[%n]x[%src_k]xf16>
+  %vo = buffer.view %out[%off] : buffer -> view<[%nt]x[%dst_k]x16x16xf16>
+  %g = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %ty = index.assume %y [lt(%y, %nt)] : index
+  %id = kernel.workitem.id<x> : index
+  %r = index.div %id, %step : index
+  %c = index.rem %id, %step : index
+  %cg = index.madd %g, %step, %c : index
+  %ci = index.assume %cg [lt(%cg, %dst_k)] : index
+  %gb = index.div %ci, %c4 : index
+  %b = index.assume %gb [lt(%gb, %src_k)] : index
+  %p = index.rem %ci, %c4 : index
+  %ry = index.madd %ty, %c16, %r : index
+  %ok = index.cmp ult, %ry, %n : index
+  %cl = scf.select %ok, %ry, %c0 : index
+  %row = index.assume %cl [lt(%cl, %n)] : index
+  %xf = vector.load %vx[%row, %b, %p, %c0] : view<[%n]x[%src_k]x4x16xf32> -> vector<16xf32>
+  %xh = vector.fptrunc %xf : vector<16xf32> to vector<16xf16>
+  vector.store %xh, %vo[%ty, %ci, %r, %c0] : vector<16xf16>, view<[%nt]x[%dst_k]x16x16xf16>
+  kernel.return
+}
+
+kernel.def target(@agnes_fp8_pf_w32) export("agnes_hc_up_local") @agnes_hc_up_local(%nt: index) {
+  %one = index.constant 1 : index
+  %ct = index.constant 160 : index
+  %th = index.constant 32 : index
+  kernel.launch.config workgroups(%ct, %nt, %one) workgroup_size(%th, %one, %one) : index
+} launch(%T_a: index, %dn: buffer, %w: buffer, %hn: buffer, %out: buffer) {
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
+  %off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c20 = index.constant 20 : index
+  %c160 = index.constant 160 : index
+  %cx = kernel.workgroup.id<x> : index
+  %cy = kernel.workgroup.id<y> : index
+  %sw_w = index.constant 16 : index
+  %sw_h = index.constant 32 : index
+  %sw_width = index.constant 160 : index
+  %sw_unit = index.constant 32 : index
+  %sw_round = index.constant 31 : index
+  %sw_t = index.add %T, %sw_round : index
+  %sw_n = index.div %sw_t, %sw_unit : index
+  %sw_band = index.div %cy, %sw_h : index
+  %sw_begin = index.mul %sw_band, %sw_h : index
+  %sw_end = index.add %sw_begin, %sw_h : index
+  %sw_full = index.cmp ule, %sw_end, %sw_n : index
+  %sw_row = index.rem %cy, %sw_h : index
+  %sw_flat = index.madd %sw_row, %sw_width, %cx : index
+  %sw_pair = index.div %sw_flat, %sw_w : index
+  %sw_g = index.div %sw_pair, %sw_h : index
+  %sw_ii = index.rem %sw_flat, %sw_w : index
+  %sw_jj = index.rem %sw_pair, %sw_h : index
+  %sw_x = index.madd %sw_g, %sw_w, %sw_ii : index
+  %sw_y = index.add %sw_begin, %sw_jj : index
+  %gx = scf.select %sw_full, %sw_x, %cx : index
+  %gy = scf.select %sw_full, %sw_y, %cy : index
+  %lane = kernel.workitem.id<x> : index
+  %l16 = index.rem %lane, %c16 : index
+  %half = index.div %lane, %c16 : index
+  %tp = index.add %T, %c15 : index
+  %nt = index.div %tp, %c16 : index
+  %tp8 = index.add %T, %c7 : index
+  %nt8 = index.div %tp8, %c8 : index
+  %xv = buffer.view %dn[%off] : buffer -> view<[%nt]x20x16x16xf16>
+  %wv = buffer.view %w[%off] : buffer -> view<4x160x20x16x16xf16>
+  %hv = buffer.view %hn[%off] : buffer -> view<[%nt8]x4x160x8x16xf16>
+  %ov = buffer.view %out[%off] : buffer -> view<[%T]x160x16xf32>
+  %zero = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero shape [%c16, %c16] : vector<8xf32>
+  %quarter = scalar.constant 0.25 : f32
+  %off0 = index.madd %gy, %c2, %c0 : index
+  %ok0 = index.cmp ult, %off0, %nt : index
+  %loc0 = scf.select %ok0, %off0, %c0 : index
+  %row0 = index.assume %loc0 [lt(%loc0, %nt)] : index
+  %tb0 = index.madd %off0, %c16, %half : index
+  %off1 = index.madd %gy, %c2, %c1 : index
+  %ok1 = index.cmp ult, %off1, %nt : index
+  %loc1 = scf.select %ok1, %off1, %c0 : index
+  %row1 = index.assume %loc1 [lt(%loc1, %nt)] : index
+  %tb1 = index.madd %off1, %c16, %half : index
+  %dc0 = index.madd %gx, %c1, %c0 : index
+  %d0 = index.assume %dc0 [range(%dc0, 0, 159)] : index
+  %r000, %r001, %r002, %r003, %r100, %r101, %r102, %r103 = scf.for %i = [%c0 to %c20 step %c2](%a000 = %init : vector<8xf32>, %a001 = %init : vector<8xf32>, %a002 = %init : vector<8xf32>, %a003 = %init : vector<8xf32>, %a100 = %init : vector<8xf32>, %a101 = %init : vector<8xf32>, %a102 = %init : vector<8xf32>, %a103 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %b000, %b001, %b002, %b003, %b100, %b101, %b102, %b103 = scf.for %j = [%c0 to %c2 step %c1](%c000 = %a000 : vector<8xf32>, %c001 = %a001 : vector<8xf32>, %c002 = %a002 : vector<8xf32>, %c003 = %a003 : vector<8xf32>, %c100 = %a100 : vector<8xf32>, %c101 = %a101 : vector<8xf32>, %c102 = %a102 : vector<8xf32>, %c103 = %a103 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
+      %k0 = index.add %i, %j : index
+      %k = index.assume %k0 [range(%k0, 0, 19)] : index
+      %x0 = vector.load %xv[%row0, %k, %l16, %c0] : view<[%nt]x20x16x16xf16> -> vector<16xf16>
+      %fa0 = vector.fragment<lhs> %x0 shape [%c16, %c16] : vector<16xf16>
+      %x1 = vector.load %xv[%row1, %k, %l16, %c0] : view<[%nt]x20x16x16xf16> -> vector<16xf16>
+      %fa1 = vector.fragment<lhs> %x1 shape [%c16, %c16] : vector<16xf16>
+      %w00 = vector.load %wv[%c0, %d0, %k, %l16, %c0] : view<4x160x20x16x16xf16> -> vector<16xf16>
+      %fb00 = vector.fragment<rhs> %w00 shape [%c16, %c16] : vector<16xf16>
+      %w01 = vector.load %wv[%c1, %d0, %k, %l16, %c0] : view<4x160x20x16x16xf16> -> vector<16xf16>
+      %fb01 = vector.fragment<rhs> %w01 shape [%c16, %c16] : vector<16xf16>
+      %w02 = vector.load %wv[%c2, %d0, %k, %l16, %c0] : view<4x160x20x16x16xf16> -> vector<16xf16>
+      %fb02 = vector.fragment<rhs> %w02 shape [%c16, %c16] : vector<16xf16>
+      %w03 = vector.load %wv[%c3, %d0, %k, %l16, %c0] : view<4x160x20x16x16xf16> -> vector<16xf16>
+      %fb03 = vector.fragment<rhs> %w03 shape [%c16, %c16] : vector<16xf16>
+      %n000 = vector.mma %fa0, %fb00, %c000 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n001 = vector.mma %fa0, %fb01, %c001 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n002 = vector.mma %fa0, %fb02, %c002 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n003 = vector.mma %fa0, %fb03, %c003 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n100 = vector.mma %fa1, %fb00, %c100 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n101 = vector.mma %fa1, %fb01, %c101 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n102 = vector.mma %fa1, %fb02, %c102 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %n103 = vector.mma %fa1, %fb03, %c103 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.yield %n000, %n001, %n002, %n003, %n100, %n101, %n102, %n103 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %b000, %b001, %b002, %b003, %b100, %b101, %b102, %b103 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %t0 = index.madd %e, %c2, %tb0 : index
+    %in0 = index.cmp ult, %t0, %T : index
+    scf.if %in0 {
+      %t = index.assume %t0 [lt(%t0, %T)] : index
+      %hgroup = index.div %t, %c8 : index
+      %ht = index.assume %hgroup [lt(%hgroup, %nt8)] : index
+      %hr = index.rem %t, %c8 : index
+      %h00 = view.load %hv[%ht, %c0, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f00 = scalar.extf %h00 : f16 to f32
+      %e00 = vector.extract %r000[%e] : vector<8xf32> -> f32
+      %g00 = scalar.logisticf<afn> %e00 : f32
+      %m00 = scalar.mulf %g00, %f00 : f32
+      %h01 = view.load %hv[%ht, %c1, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f01 = scalar.extf %h01 : f16 to f32
+      %e01 = vector.extract %r001[%e] : vector<8xf32> -> f32
+      %g01 = scalar.logisticf<afn> %e01 : f32
+      %m01 = scalar.mulf %g01, %f01 : f32
+      %h02 = view.load %hv[%ht, %c2, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f02 = scalar.extf %h02 : f16 to f32
+      %e02 = vector.extract %r002[%e] : vector<8xf32> -> f32
+      %g02 = scalar.logisticf<afn> %e02 : f32
+      %m02 = scalar.mulf %g02, %f02 : f32
+      %h03 = view.load %hv[%ht, %c3, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f03 = scalar.extf %h03 : f16 to f32
+      %e03 = vector.extract %r003[%e] : vector<8xf32> -> f32
+      %g03 = scalar.logisticf<afn> %e03 : f32
+      %m03 = scalar.mulf %g03, %f03 : f32
+      %ab0 = scalar.addf %m00, %m01 : f32
+      %cd0 = scalar.addf %m02, %m03 : f32
+      %total0 = scalar.addf %ab0, %cd0 : f32
+      %y0 = scalar.mulf %total0, %quarter : f32
+      view.store %y0, %ov[%t, %d0, %l16] : f32, view<[%T]x160x16xf32>
+    }
+    %t1 = index.madd %e, %c2, %tb1 : index
+    %in1 = index.cmp ult, %t1, %T : index
+    scf.if %in1 {
+      %t = index.assume %t1 [lt(%t1, %T)] : index
+      %hgroup = index.div %t, %c8 : index
+      %ht = index.assume %hgroup [lt(%hgroup, %nt8)] : index
+      %hr = index.rem %t, %c8 : index
+      %h00 = view.load %hv[%ht, %c0, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f00 = scalar.extf %h00 : f16 to f32
+      %e00 = vector.extract %r100[%e] : vector<8xf32> -> f32
+      %g00 = scalar.logisticf<afn> %e00 : f32
+      %m00 = scalar.mulf %g00, %f00 : f32
+      %h01 = view.load %hv[%ht, %c1, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f01 = scalar.extf %h01 : f16 to f32
+      %e01 = vector.extract %r101[%e] : vector<8xf32> -> f32
+      %g01 = scalar.logisticf<afn> %e01 : f32
+      %m01 = scalar.mulf %g01, %f01 : f32
+      %h02 = view.load %hv[%ht, %c2, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f02 = scalar.extf %h02 : f16 to f32
+      %e02 = vector.extract %r102[%e] : vector<8xf32> -> f32
+      %g02 = scalar.logisticf<afn> %e02 : f32
+      %m02 = scalar.mulf %g02, %f02 : f32
+      %h03 = view.load %hv[%ht, %c3, %d0, %hr, %l16] : view<[%nt8]x4x160x8x16xf16> -> f16
+      %f03 = scalar.extf %h03 : f16 to f32
+      %e03 = vector.extract %r103[%e] : vector<8xf32> -> f32
+      %g03 = scalar.logisticf<afn> %e03 : f32
+      %m03 = scalar.mulf %g03, %f03 : f32
+      %ab0 = scalar.addf %m00, %m01 : f32
+      %cd0 = scalar.addf %m02, %m03 : f32
+      %total0 = scalar.addf %ab0, %cd0 : f32
+      %y0 = scalar.mulf %total0, %quarter : f32
+      view.store %y0, %ov[%t, %d0, %l16] : f32, view<[%T]x160x16xf32>
     }
   }
   kernel.return

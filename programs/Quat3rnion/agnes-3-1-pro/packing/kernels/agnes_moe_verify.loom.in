@@ -1,0 +1,92 @@
+//     Launch: workgroups = (M / $stride, %n_act_pairs, 1), workgroup_size = ($threads, 1, 1).
+kernel.def target(@agnes_w4_w32) export("agnes_moe_w4_gemv_dyn$suffix") @agnes_moe_w4_gemv_dyn$suffix(%M_t16: index, %n_act_pairs_b: buffer) {
+  %o0 = index.constant 0 : offset
+  %nv = buffer.view %n_act_pairs_b[%o0] : buffer -> view<1xi32>
+  %n32 = view.load %nv[0] : view<1xi32> -> i32
+  %nb = scalar.assume %n32 [range(%n32, 0, 640)] : i32
+  %ny = index.cast %nb : i32 to index
+  %c1 = index.constant 1 : index
+  %th = index.constant $threads : index
+$pair_grid  kernel.launch.config workgroups($grid, %ny, %c1) workgroup_size(%th, %c1, %c1) : index
+} launch(%T_a: index, %P_a: index, %M_a: index, %nkg_a: index, %ksteps_a: index, %x_rows_a: index, %x_per_pair: i1, %act_toks_b: buffer, %route_ids_b: buffer, %xqh_b: buffer, %xql_b: buffer, %xsc_b: buffer, %wq_b: buffer, %wsc_b: buffer, %out_b: buffer) {
+  %act_toks, %rids, %xqh, %xql, %xsc, %wq, %wsc, %out = buffer.assume.noalias %act_toks_b, %route_ids_b, %xqh_b, %xql_b, %xsc_b, %wq_b, %wsc_b, %out_b : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %T = index.assume %T_a [range(%T_a, 1, 64)] : index
+  %P = index.assume %P_a [range(%P_a, 10, 640)] : index
+  %M = $rows : index
+  %nkg = $groups : index
+  %ksteps = $steps : index
+  %xr = index.assume %x_rows_a [range(%x_rows_a, 1, 640)] : index
+  %o0 = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c10 = index.constant 10 : index
+  %c16 = index.constant 16 : index
+  %n16 = index.div %M, %c16 : index
+  %half_ks = $half_steps : index
+
+$tile_coords
+  %tile = index.assume %tile_r [lt(%tile_r, %n16)] : index
+  %pa = index.assume %pa_r [lt(%pa_r, %P)] : index
+  %tslot_r = index.div %pa, %c10 : index
+  %tslot = index.assume %tslot_r [lt(%tslot_r, %T)] : index
+  %k = index.rem %pa, %c10 : index
+  %atv = buffer.view %act_toks[%o0] : buffer -> view<[%T]xi32>
+  %ot32 = view.load %atv[%tslot] : view<[%T]xi32> -> i32
+  %otb = scalar.assume %ot32 [range(%ot32, 0, 63)] : i32
+  %tok_i = index.cast %otb : i32 to index
+  %p_r = index.madd %tok_i, %c10, %k : index
+  %p = index.assume %p_r [ge(%p_r, 0), lt(%p_r, %P)] : index
+
+  %lane = $lane : index
+  %half = index.div %lane, %c16 : index
+  %row16 = index.rem %lane, %c16 : index
+
+  %vr = buffer.view %rids[%o0] : buffer -> view<[%P]xi32>
+  %eid_i = view.load %vr[%p] : view<[%P]xi32> -> i32
+  %c511_m = scalar.constant 511 : i32
+  %eid_cl = scalar.andi %eid_i, %c511_m : i32
+  %eid_r = index.cast %eid_cl : i32 to index
+  %eid = index.assume %eid_r [range(%eid_r, 0, 511)] : index
+  %xrow_r = $input_row : index
+  %xrow = index.assume %xrow_r [ge(%xrow_r, 0), lt(%xrow_r, %xr)] : index
+
+  %ks_start = index.mul %half, %half_ks : index
+
+  %vxh = buffer.view %xqh[%o0] : buffer -> view<[%xr]x[%nkg]x[%ksteps]x2xi32>
+  %vxl = buffer.view %xql[%o0] : buffer -> view<[%xr]x[%nkg]x[%ksteps]x2xi32>
+  %vxs = buffer.view %xsc[%o0] : buffer -> view<[%xr]x[%nkg]xf32>
+  %vwq = buffer.view %wq[%o0] : buffer -> view<512x[%n16]x[%nkg]x[%ksteps]x16x2xi32>
+  %vws = buffer.view %wsc[%o0] : buffer -> view<512x[%n16]x[%nkg]x16xf16>
+  %vout = buffer.view %out[%o0] : buffer -> view<[%P]x[%n16]x16xf32>
+
+  %z0 = scalar.constant 0.0 : f32
+  %c15_i = scalar.constant 15 : i32
+  %is_g256 = index.cmp eq, %ksteps, %c16 : index
+  %sum_half = scf.for %kg = [%c0 to %nkg step %c1](%acc = %z0 : f32) -> (f32) {
+    %z1 = vector.splati 0 : vector<1xi32>
+$dot
+    %ih = vector.extract %ih_v[0] : vector<1xi32> -> i32
+    %il = vector.extract %il_v[0] : vector<1xi32> -> i32
+    %ih15 = scalar.muli %ih, %c15_i : i32
+    %itot = scalar.addi %ih15, %il : i32
+    %ftot = scalar.sitofp %itot : i32 to f32
+    %wsh = view.load %vws[%eid, %tile, %kg, %row16] : view<512x[%n16]x[%nkg]x16xf16> -> f16
+    %wsf = scalar.extf %wsh : f16 to f32
+    %xsf = view.load %vxs[%xrow, %kg] : view<[%xr]x[%nkg]xf32> -> f32
+    %sc = scalar.mulf %wsf, %xsf : f32
+    %acc_n = scalar.fmaf %ftot, %sc, %acc : f32
+    scf.yield %acc_n : f32
+  }
+  %c16_i = scalar.constant 16 : i32
+  %c32_i = scalar.constant 32 : i32
+  %other, %_o = kernel.subgroup.shuffle<xor> %sum_half, %c16_i, %c32_i : f32, i32, i32
+  %final = scalar.addf %sum_half, %other : f32
+  %is_lo = index.cmp eq, %half, %c0 : index
+  scf.if %is_lo {
+    view.store %final, %vout[%p, %tile, %row16] : f32, view<[%P]x[%n16]x16xf32>
+  }
+  kernel.return
+}

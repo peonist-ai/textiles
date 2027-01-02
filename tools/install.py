@@ -102,10 +102,11 @@ def weights(card, origin, override):
     service = card["variants"][preset["variant"]]["services"][preset["service"]]
     groups = service["parameters"]
     params = [groups["model"]]
-    if "vision" in groups:
-        params.append(groups["vision"])
+    for name in ("vision", "dflash"):
+        if name in groups:
+            params.append(groups[name])
     if any(group.get("origin", "@prepared/") != "@prepared/" for group in params):
-        raise ValueError("Expected @prepared/ model and image parameters")
+        raise ValueError("Expected @prepared/ model, image and draft parameters")
     if override:
         repo, _, revision = override.partition("@")
     else:

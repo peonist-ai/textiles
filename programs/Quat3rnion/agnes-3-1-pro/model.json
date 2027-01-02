@@ -14,6 +14,11 @@
       "kind": "hf",
       "repository": "Quat3rnion/Agnes-3.1-Pro-Halogen-Loom",
       "revision": "87bc58b379be48aae7072ecf9f6c41ca7cd52a12"
+    },
+    "dyluhn": {
+      "kind": "hf",
+      "repository": "Dyluhn/Agnes-3.1-Pro-DFlash2",
+      "revision": "192efa07c2bf435f97929196131a57e446f7c0c6"
     }
   },
   "services": {
@@ -185,7 +190,7 @@
         "rows": 4,
         "max_sessions": 4,
         "context_capacity": 131072,
-        "prefill_capacity": 4096,
+        "prefill_capacity": 32768,
         "max_tokens": 4096,
         "prefix_cache_capacity": 2,
         "session_cache_capacity": 0,

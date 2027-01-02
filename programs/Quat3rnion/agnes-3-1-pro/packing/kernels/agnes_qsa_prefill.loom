@@ -186,13 +186,13 @@ kernel.def target(@agnes_qsa_pf_w32) export("agnes_qsa_idx_fallback") @agnes_qsa
   %o0 = index.constant 0 : offset
   %nv = buffer.view %idx_nfb_b[%o0] : buffer -> view<1xi32>
   %n32 = view.load %nv[0] : view<1xi32> -> i32
-  %nb = scalar.assume %n32 [range(%n32, 0, 4096)] : i32
+  %nb = scalar.assume %n32 [range(%n32, 0, 32768)] : i32
   %nx = index.cast %nb : i32 to index
   %c1 = index.constant 1 : index
   %th = index.constant 128 : index
   kernel.launch.config workgroups(%nx, %c1, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%T_a: index, %qsa_idx_a: index, %pool_a: index, %ctx_a: index, %desc: buffer, %origins: buffer, %arena: buffer, %iq_b: buffer, %klnw_b: buffer, %invf_b: buffer, %sel_b: buffer) {
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %qsa_idx = index.assume %qsa_idx_a [range(%qsa_idx_a, 0, 13)] : index
   %pool = index.assume %pool_a [range(%pool_a, 128, 33554432)] : index
   %ctx = index.assume %ctx_a [range(%ctx_a, 128, 1048576)] : index
@@ -434,7 +434,7 @@ kernel.def target(@agnes_qsa_pf_w32) export("agnes_qsa_flash_wmma") @agnes_qsa_f
   %o0 = index.constant 0 : offset
   %nv = buffer.view %idx_nfb_b[%o0] : buffer -> view<1xi32>
   %n32 = view.load %nv[0] : view<1xi32> -> i32
-  %nb = scalar.assume %n32 [range(%n32, 0, 4096)] : i32
+  %nb = scalar.assume %n32 [range(%n32, 0, 32768)] : i32
   %ny = index.cast %nb : i32 to index
   %c2 = index.constant 2 : index
   %c1 = index.constant 1 : index
@@ -442,7 +442,7 @@ kernel.def target(@agnes_qsa_pf_w32) export("agnes_qsa_flash_wmma") @agnes_qsa_f
   kernel.launch.config workgroups(%c2, %ny, %c1) workgroup_size(%th, %c1, %c1) : index
 } launch(%T_a: index, %qsa_idx_a: index, %pool_a: index, %ctx_a: index, %desc: buffer, %origins: buffer, %arena: buffer, %q_b: buffer, %g_b: buffer, %sel_b: buffer, %out_b: buffer) {
   %q_buf, %g_buf, %sel_buf, %out_buf = buffer.assume.noalias %q_b, %g_b, %sel_b, %out_b : buffer, buffer, buffer, buffer
-  %T = index.assume %T_a [range(%T_a, 1, 4096)] : index
+  %T = index.assume %T_a [range(%T_a, 1, 32768)] : index
   %qsa_idx = index.assume %qsa_idx_a [range(%qsa_idx_a, 0, 13)] : index
   %pool = index.assume %pool_a [range(%pool_a, 128, 33554432)] : index
   %ctx = index.assume %ctx_a [range(%ctx_a, 128, 1048576)] : index

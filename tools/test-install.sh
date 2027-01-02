@@ -54,6 +54,10 @@ cat >repo/programs/User/Multi/model.json <<'EOF'
   "presets":{"chat":{"variant":"native","service":"chat"}},
   "variants":{"native":{"services":{"chat":{"parameters":{"model":{
     "origin":"@prepared/","files":[{"path":"parameter/a.safetensors"}]
+  },"vision":{
+    "origin":"@prepared/","files":[{"path":"parameter/vision.safetensors"}]
+  },"dflash":{
+    "origin":"@prepared/","files":[{"path":"parameter/dflash.safetensors"}]
   }}}}}}
 }
 EOF
@@ -62,15 +66,18 @@ git -C repo -c user.name=test -c user.email=test@example.org commit -qm 'multi v
 cat >hf <<'EOF'
 #!/usr/bin/env bash
 set -eu
-echo "$2@$5" >"$PWD/last_hf"
-mkdir -p "$7/parameter"
-echo weights >"$7/parameter/a.safetensors"
+[[ "$3 $4 $5" == "parameter/a.safetensors parameter/vision.safetensors parameter/dflash.safetensors" ]]
+echo "$2@$7" >"$PWD/last_hf"
+mkdir -p "$9/parameter"
+for f in "$3" "$4" "$5"; do echo weights >"$9/$f"; done
 EOF
 chmod +x hf
 # Default (non-interactive) selects stock into User/Multi
 "${cli[@]}" User/Multi --dest multi
 grep -Fx 'User/Multi-Stock@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' last_hf
 test -s multi/User/Multi/parameter/a.safetensors
+test -s multi/User/Multi/parameter/vision.safetensors
+test -s multi/User/Multi/parameter/dflash.safetensors
 # --variant abliterated installs side-by-side into User/Multi-abliterated and rewrites origins
 "${cli[@]}" User/Multi --dest multi --variant abliterated
 grep -Fx 'User/Multi-Abl@cccccccccccccccccccccccccccccccccccccccc' last_hf

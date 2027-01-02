@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack incoai/Qwen3.8-Flash-Next-DFlash2 into hybrid W4-N16K16 + FP8-blk64 parameter/dflash.safetensors (536 MB).
+"""Pack the Qwen or Agnes DFlash2 checkpoint into hybrid W4-N16K16 + FP8-blk64 (536 MB).
 
 - Propose-only large projections (q_proj, o_proj, mlp.gate/up/down_proj; 816 MB BF16 -> 207 MB):
   NemoChonk W4-N16K16 (Sylvester H_128 + 5-pt MSE INT4 [-7, 7], G=256) for zero-LDS 8-token dot8i4 propose.
@@ -73,12 +73,7 @@ def pack_w4_n16k16_g256(w_t: torch.Tensor):
     return torch.from_numpy(np.ascontiguousarray(packed)), torch.from_numpy(np.ascontiguousarray(wsc))
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src", type=Path, required=True, help="Path to incoai/Qwen3.8-Flash-Next-DFlash2 model.safetensors")
-    ap.add_argument("--out", type=Path, required=True, help="Output path (e.g. parameter/dflash.safetensors)")
-    args = ap.parse_args()
-
+def pack(src: Path, dest: Path):
     t0 = time.perf_counter()
     w4_suffixes = (
         ".self_attn.q_proj.weight",
@@ -96,7 +91,7 @@ def main():
     )
 
     out = {}
-    with safe_open(str(args.src), framework="pt") as f:
+    with safe_open(str(src), framework="pt") as f:
         for k in sorted(f.keys()):
             t = f.get_tensor(k)
             if k.endswith(w4_suffixes):
@@ -112,10 +107,14 @@ def main():
             else:
                 out[k] = t.contiguous()
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    save_file(out, str(args.out))
-    print(f"Wrote {args.out}: {os.path.getsize(args.out)/1e6:.2f} MB ({len(out)} tensors) in {time.perf_counter()-t0:.1f}s")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    save_file(out, str(dest))
+    print(f"Wrote {dest}: {os.path.getsize(dest)/1e6:.2f} MB ({len(out)} tensors) in {time.perf_counter()-t0:.1f}s")
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", type=Path, required=True, help="Path to DFlash2 model.safetensors")
+    ap.add_argument("--out", type=Path, required=True, help="Output path (e.g. parameter/dflash.safetensors)")
+    args = ap.parse_args()
+    pack(args.src, args.out)

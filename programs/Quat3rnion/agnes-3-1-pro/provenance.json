@@ -6,6 +6,11 @@
       "github": "Quat3rnion"
     }
   ],
+  "contributors": [
+    {
+      "github": "jaberrio"
+    }
+  ],
   "license": "Apache-2.0",
   "derived_from": [
     {
@@ -27,9 +32,9 @@
     },
     {
       "source": "https://github.com/peonist-ai/textiles",
-      "revision": "fae837b5e3bf28cb6f699c6d42dc08e3a81e121b",
+      "revision": "fae837bfd8cc96796ff1dbdccf8cb179c5668b9d",
       "license": "Apache-2.0",
-      "changes": "Vendored canonical kernel-kit templates (moe/route_sort, runtime/recurrent_fork, runtime/ngram6, runtime/compact_logits) and adapted 4-way file-backed n-gram staging, prefix-cache recurrent fork, W4-N16K16 quantization, speculative DFlash2/6-gram drafting, and Gumbel-max sampling patterns from programs/Quat3rnion/hy41-flash and programs/Quat3rnion/nemochonk."
+      "changes": "Vendored canonical kernel-kit templates (moe/route_sort, runtime/recurrent_fork, runtime/ngram6, runtime/compact_logits) and adapted 4-way file-backed n-gram staging, prefix-cache recurrent fork, W4-N16K16 quantization, speculative DFlash2/6-gram drafting, and Gumbel-max sampling patterns from programs/Quat3rnion/hy41-flash and programs/Quat3rnion/nemochonk. The Agnes generator expands prefill bounds locally for 32K chunks and leaves the shared templates unchanged."
     }
   ],
   "weights": [
@@ -46,6 +51,11 @@
     {
       "repository": "incoai/Qwen3.8-Flash-Next-DFlash2",
       "revision": "99c1a314258760758f7a3a0a40172da1029d7289",
+      "license": "Apache-2.0"
+    },
+    {
+      "repository": "Dyluhn/Agnes-3.1-Pro-DFlash2",
+      "revision": "192efa07c2bf435f97929196131a57e446f7c0c6",
       "license": "Apache-2.0"
     },
     {
@@ -213,33 +223,37 @@
     }
   ],
   "loom_version": "0.3.0",
-  "tested_with": "halogen-flash-server 0.27.1 (stock 110 GB pool, HALOGEN_KV_SLOTS=4 and 2, prefill_capacity=4096, draft_depth=3, 5-tier prefill pipeline + DSpark/W4-FP8 DFlash2 + Qwen3.8 BF16/F32 vision projector & Region 2 3D mRoPE [11,11,10]: loom-opt verified on all 26 .loom files; live GPU 9-test multimodal A/B comparing Agnes-AI/Agnes-3.1-Pro native visual weights vs peonist-ai/halogen-qwen3.8-flash-next/qwen38-flash-next-vision.hgn [single/multi-shape, OCR, bar chart, multi-image arithmetic, multi-turn RAM prefix-cached image follow-up 414/452 cached, 4,485-tok long-context Region 2 3D mRoPE indexer retrieval, benchmark chart, XML tool call], plus 11,978-tok RAM & full-restart disk cache parity [11,971/11,978 cached, exact SHA-256 0ef962215cc05578, 1,038 tok/s cold], HALOGEN_KV_SLOTS=2 smoke, journalctl -k 0 page faults; text speed baselines on 2005cbd: BetterBench 26.12.1.1 20-pass [160/160 decode + 40/40 prefill + 192/192 concurrency, 0 errors], 3-phase verify_agnes_halogen.py, Tool Eval 98% [69/69] & Hard Mode 89% [28/28])",
+  "tested_with": "halogen-flash-server 0.27.1, stock pool, 4 slots, context 131072, prefill 32768. Optional Dyluhn depth 7, BetterBench 26.12.2.2 (160/160 decode, 40/40 prefill, 144/144 C1/C2/C4). Also tested 2 slots, images, cold 2K to 64K prompts, 33048-token retrieval, 32768 and 130944-token decode, disk restart, GPU history, split and draft checks. Greedy replies matched archived stock on 13/15 fixed prompts. Repeating an uncached 32768-token prompt gave different text. No full IFEval or paired 20-pass baseline.",
   "reported": {
-    "commit": "2005cbd03244411e2d89deceacdcf0067597ab44",
-    "date": "2027-01-01",
+    "commit": "d6979a0233e94fa33d2d2cd33fc80beae5b5afc4",
+    "date": "2027-01-02",
     "halogen_version": "0.27.1",
-    "machine": "Framework Desktop FRANMFCP06, Ryzen AI Max+ 395, Radeon 8060S, 128 GB",
-    "power_limit_w": 100,
-    "method": "HALOGEN_KV_SLOTS=4, context_capacity=131072, prefill_capacity=4096, draft_depth=3, 5-tier prefill pipeline (WMMA QSA, Chunked WY GDN, Fast FP8 + Fused mHC4, BM=64 MoE + Fused Inject/Norm, Class-C StrideKV s=4 at pos>=2048), stock 110 GB pool (BetterBench 26.12.1.1 20-pass weighted C=1 decode & 4-client concurrency; strictly uncached 42,607-tok 32K cold prefill + 4/4 needles via verify_agnes_halogen.py)",
+    "machine": "ASUS ROG Flow Z13, Ryzen AI MAX+ 395, Radeon 8060S (gfx1151), 128 GB",
+    "power_limit_w": 70,
+    "method": "PR #73 optional Dyluhn profile (packing/prepare_dyluhn.py), seven proposals, four slots, 131072 context, StrideKV s=4. Cold prefill over 32945, 33006 and 33009 tokens, rounded mean length and pooled engine time. BetterBench 26.12.2.2, high reasoning, 20 runs per category for weighted single-stream decode. C4 counts all generated tokens across 48 requests divided by group wall time including prefill. BetterBench reused 277 prefix tokens per request. Quality equivalence remains unverified.",
     "weights": {
-      "variant": "w4-n16k16-dflash2-w4fp8",
+      "variant": "w4-n16k16-dyluhn-w4fp8-d7",
       "sources": [
         {
           "repository": "Quat3rnion/Agnes-3.1-Pro-Halogen-Loom",
-          "revision": "35a0432be4bebe9d260dc97d2b197ab9f477b92c"
+          "revision": "87bc58b379be48aae7072ecf9f6c41ca7cd52a12"
+        },
+        {
+          "repository": "Dyluhn/Agnes-3.1-Pro-DFlash2",
+          "revision": "192efa07c2bf435f97929196131a57e446f7c0c6"
         }
       ]
     },
     "prefill": {
-      "prompt_tokens": 42607,
-      "tokens_per_s": 1032.2
+      "prompt_tokens": 32987,
+      "tokens_per_s": 1791.3
     },
     "decode": {
-      "tokens_per_s": 31.12
+      "tokens_per_s": 39.41
     },
     "decode_many": {
       "streams": 4,
-      "tokens_per_s": 44.76
+      "tokens_per_s": 42.49
     }
   }
 }
